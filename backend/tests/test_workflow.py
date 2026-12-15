@@ -1,0 +1,278 @@
+"""在隔离的 PostgreSQL 测试库中验证业务流程。"""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from threading import Barrier
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
+from app import extract, main, worker, workflow
+from app.db import Event, Order, Request, Session, engine, now, today
+from app.schemas import Extraction, Intake, Rebase, Review
+from app.seed import seed
+
+client = TestClient(main.app)
+
+
+@pytest.fixture(autouse=True)
+def sandbox():
+    if engine.url.database != 'orderdesk_test' or engine.url.host != 'testdb':
+        pytest.fail('Only run tests with compose.test.yaml')
+    with engine.begin() as conn:
+        conn.execute(text('TRUNCATE events, requests, orders RESTART IDENTITY'))
+    seed()
+
+
+def incoming(source='mail-01', body='折光台灯从 80 盏改为 100 盏。'):
+    return Intake(
+        source_id=source, subject='下周调整', sender='小李', body=body, order_code='PO-2612-048'
+    )
+
+
+def queue(**kwargs):
+    with Session.begin() as db:
+        return workflow.enqueue(db, incoming(**kwargs), 'test')['id']
+
+
+def take(uid):
+    with Session() as db:
+        return db.get(Request, uid)
+
+
+def command(qty=90, version=1, **kwargs):
+    args = dict(
+        action='approve',
+        version=version,
+        attempt=1,
+        due=today() + timedelta(days=15),
+        quantities={'LT-042': qty, 'PD-116': 32, 'WL-008': 60, 'FL-201': 18},
+        acknowledge=True,
+    )
+    return Review(**{**args, **kwargs})
+
+
+def submit(uid, data):
+    return client.post(f'/api/requests/{uid}/decision', json=data.model_dump(mode='json'))
+
+
+def parallel(*funcs):
+    barrier = Barrier(len(funcs))
+
+    def execute(fn):
+        barrier.wait(timeout=5)
+        return fn()
+
+    with ThreadPoolExecutor(len(funcs)) as pool:
+        return list(pool.map(execute, funcs))
+
+
+def test_seed_idempotent_and_inbox_search():
+    seed()
+    inbox = client.get('/api/requests?group=pending').json()
+    assert len(inbox['items']) == 6 and inbox['counts']['manual'] == 2
+    assert len(client.get('/api/requests', params={'q': '栖木'}).json()['items']) == 1
+    assert not client.get('/api/requests', params={'q': '%'}).json()['items']
+    assert len(client.get('/api/orders').json()) == 8
+
+
+def test_concurrent_inbox_deduplication_and_different_content():
+    def deliver():
+        with Session.begin() as db:
+            return workflow.enqueue(db, incoming(), 'test')
+
+    a, b = parallel(deliver, deliver)
+    assert a['id'] == b['id'] and a['duplicate'] != b['duplicate']
+    response = client.post('/api/requests', json=incoming(body='另一封').model_dump())
+    assert response.status_code == 409
+
+
+def test_simultaneous_claims_get_distinct_jobs():
+    first, second = queue(), queue(source='two')
+    assert {job.id for job in parallel(worker.claim, worker.claim)} == {first, second}
+    assert worker.claim() is None
+
+
+def test_expired_attempt_cannot_write_over_new_result():
+    uid = queue()
+    old = worker.claim()
+    with Session.begin() as db:
+        db.get(Request, uid).lease_until = now() - timedelta(seconds=1)
+    assert not worker.finish(old, error='too late')
+    new = worker.claim()
+    assert new.attempt == old.attempt + 1
+    assert worker.process(new)
+    assert not worker.finish(old, error='late')
+    req = take(uid)
+    assert req.proposal['lines'][0]['qty'] == 100 and req.state == 'review'
+    assert submit(uid, command()).status_code == 409
+    assert submit(uid, command(attempt=2)).status_code == 200
+
+
+def test_atomic_approval_and_idempotent_replay():
+    first, second = parallel(lambda: submit(1, command()), lambda: submit(1, command()))
+    assert sorted([first.json()['replayed'], second.json()['replayed']]) == [False, True]
+    assert submit(1, command(99)).status_code == 409
+    r = client.get('/api/requests/1').json()
+    assert r['decision']['delta'] == 268000 and r['order']['version'] == 2
+    assert r['base']['items'][0]['qty'] == 80 and r['proposal']['lines'][0]['qty'] == 120
+    assert sum(ev['action'] == 'approved' for ev in r['events']) == 1
+
+
+def test_parallel_orders_conflict_rebase_and_note():
+    uid = queue()
+    worker.process(worker.claim())
+    results = parallel(lambda: submit(uid, command(91)), lambda: submit(1, command(92)))
+    assert sorted(x.status_code for x in results) == [200, 409]
+    loser = uid if results[0].status_code == 409 else 1
+    assert client.get(f'/api/requests/{loser}').json()['stale']
+    with Session.begin() as db:
+        workflow.rebase(db, loser, Rebase(version=1, current=2), 'test')
+    assert submit(loser, command(98, version=2)).status_code == 422
+    assert submit(loser, command(98, version=2, note='电话核对')).status_code == 200
+    assert take(loser).decision['after']['version'] == 3
+
+
+def test_transaction_rolls_back_if_audit_fails(monkeypatch):
+    def bad_log(db, *args, **kwargs):
+        db.add(Event(request_id=-99, actor='test', action='approved', detail='FK must fail'))
+
+    monkeypatch.setattr(workflow, 'record', bad_log)
+    with pytest.raises(IntegrityError), Session.begin() as db:
+        workflow.decide(db, 1, command(), 'test')
+    with Session() as db:
+        assert db.get(Request, 1).state == 'review' and db.get(Order, 'PO-2612-048').version == 1
+
+
+def test_reject_is_terminal_and_order_unchanged():
+    assert submit(1, command(action='reject')).status_code == 422
+    assert submit(1, command(action='reject', note='不符合要求')).status_code == 200
+    assert submit(1, command()).status_code == 409
+    with Session() as db:
+        assert db.get(Order, 'PO-2612-048').version == 1
+
+
+@pytest.mark.parametrize(
+    'changes',
+    [
+        {'acknowledge': False},
+        {'due': today() - timedelta(days=1)},
+        {'qty': 80},
+        {'quantities': {'invalid': 90}},
+        {'quantities': {k: 0 for k in command().quantities}},
+    ],
+)
+def test_invariants(changes):
+    assert submit(1, command(**changes)).status_code == 422
+    assert take(1).state == 'review'
+
+
+def test_read_only_and_account_mode(monkeypatch):
+    assert (
+        client.post(
+            '/api/requests', json=incoming().model_dump(), headers={'X-Demo-Role': 'viewer'}
+        ).status_code
+        == 403
+    )
+    monkeypatch.setattr(main, 'DEMO', False)
+    monkeypatch.setenv('VIEW_PASSWORD', 'test-reader')
+    monkeypatch.setenv('REVIEW_PASSWORD', 'test-writer')
+    assert client.get('/api/me').status_code == 401
+    assert (
+        client.post(
+            '/api/requests', json=incoming().model_dump(), auth=('viewer', 'test-reader')
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            '/api/requests', json=incoming().model_dump(), auth=('reviewer', 'test-writer')
+        ).status_code
+        == 200
+    )
+
+
+@pytest.mark.parametrize('invalid', [True, '120', -4, 100000, 1.5, None])
+def test_pydantic_strict_numeric(invalid):
+    with pytest.raises(ValidationError):
+        Extraction(
+            lines=[{'qty': invalid, 'sku': 'LT-042', 'quote': 'test'}],
+            delivery=None,
+            uncertainty=None,
+        )
+
+
+def test_fake_model_evidence_duplicate_and_missing_keys():
+    body = 'PO-2612-049 折光台灯改为 120 盏。请取消浮岛吊灯。'
+    lines = [
+        ('LT-042', 1200, body),
+        ('PD-116', 0, body),
+        ('PD-116', 0, body),
+        ('XX-000', 1, body),
+        ('WL-008', 1, '半月壁灯改为1盏'),
+    ]
+    raw = Extraction(
+        lines=[{'sku': k, 'qty': q, 'quote': s} for k, q, s in lines],
+        delivery=None,
+        uncertainty=None,
+    )
+    result = extract.assess(raw, body, take(1).base, 'PO-2612-048')
+    assert not result['lines'] and len(result['warnings']) >= 5
+
+
+def test_remote_adapter_request_and_parse(monkeypatch):
+    monkeypatch.setenv('MODEL_MODE', 'remote')
+    monkeypatch.setenv('MODEL_URL', 'https://model.invalid/chat/completions')
+    monkeypatch.setenv('MODEL_ID', 'fixture')
+    monkeypatch.setenv('MODEL_KEY', 'test')
+
+    def stub(url, headers, timeout, json):
+        assert json['response_format']['json_schema']['strict']
+        assert 'price' not in json['messages'][1]['content']
+        content = '{"lines":[{"sku":"LT-042","qty":100,"quote":"折光台灯从 80 盏改为 100 盏"}],"delivery":null,"uncertainty":null}'
+        return httpx.Response(
+            200,
+            request=httpx.Request('POST', url),
+            json={'choices': [{'message': {'content': content}}]},
+        )
+
+    monkeypatch.setattr(extract.httpx, 'post', stub)
+    uid = queue()
+    assert worker.process(worker.claim())
+    assert take(uid).state == 'review' and take(uid).proposal['engine'] == 'fixture'
+
+
+def test_transient_timeout_budget_manual_retry_and_late_rejection(monkeypatch):
+    uid = queue()
+
+    def timeout(*args):
+        raise httpx.ReadTimeout('simulated timeout')
+
+    monkeypatch.setenv('MODEL_MODE', 'remote')
+    monkeypatch.setattr(extract, 'remote', timeout)
+    for i in range(3):
+        with Session.begin() as db:
+            db.get(Request, uid).available = now() - timedelta(seconds=1)
+        worker.process(worker.claim())
+        assert take(uid).state == ('manual' if i == 2 else 'queued')
+    assert client.post(f'/api/requests/{uid}/retry').status_code == 200
+    assert client.post(f'/api/requests/{uid}/retry').status_code == 409
+    monkeypatch.setenv('MODEL_MODE', 'offline')
+    worker.process(worker.claim())
+    assert take(uid).state == 'review' and take(uid).attempt == 4
+
+
+def test_bad_remote_result_quarantined(monkeypatch):
+    uid = queue()
+    monkeypatch.setenv('MODEL_MODE', 'remote')
+
+    def broken(*args):
+        raise ValueError('not valid JSON')
+
+    monkeypatch.setattr(extract, 'remote', broken)
+    worker.process(worker.claim())
+    assert take(uid).state == 'manual' and take(uid).decision is None

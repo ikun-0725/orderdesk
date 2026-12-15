@@ -1,0 +1,21 @@
+# Environment variables (keep the example)
+.env
+.env.*
+!.env.example
+
+# Dependencies and build artifacts
+**/node_modules/
+**/dist/
+**/test-results/
+**/playwright-report/
+**/__pycache__/
+**/.venv/
+**/.pytest_cache/
+*.pyc
+*.log
+
+# OS and editor files
+.DS_Store
+.ruff_cache
+/.idea/
+/.vscode/

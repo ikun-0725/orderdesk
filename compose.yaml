@@ -1,0 +1,62 @@
+name: orderdesk
+x-app: &app
+  image: orderdesk-api:local
+  build: ./backend
+  environment: &runtime
+    DATABASE_URL: postgresql+psycopg://orderdesk:${DB_PASSWORD:-desk-local}@db:5432/orderdesk
+    MODEL_MODE: ${MODEL_MODE:-offline}
+    TZ: Asia/Shanghai
+  depends_on:
+    db: {condition: service_healthy}
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: orderdesk
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-desk-local}
+      POSTGRES_DB: orderdesk
+    volumes:
+      - desk-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orderdesk -d orderdesk"]
+      interval: 3s
+      retries: 15
+      timeout: 3s
+    restart: unless-stopped
+  init:
+    <<: *app
+    command: ["sh", "-ec", "alembic upgrade head && python -m app.seed"]
+  api:
+    <<: *app
+    depends_on:
+      init: {condition: service_completed_successfully}
+    environment:
+      <<: *runtime
+      DEMO_MODE: ${DEMO_MODE:-true}
+      REVIEW_PASSWORD: ${REVIEW_PASSWORD:-}
+      VIEW_PASSWORD: ${VIEW_PASSWORD:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 6s
+      retries: 10
+      timeout: 4s
+    restart: unless-stopped
+  worker:
+    <<: *app
+    depends_on:
+      init: {condition: service_completed_successfully}
+    command: ["python", "-m", "app.worker"]
+    environment:
+      <<: *runtime
+      MODEL_URL: ${MODEL_URL:-}
+      MODEL_ID: ${MODEL_ID:-}
+      MODEL_KEY: ${MODEL_KEY:-}
+    restart: unless-stopped
+  web:
+    build: ./frontend
+    ports: ["127.0.0.1:${DESK_PORT:-8310}:80"]
+    depends_on:
+      api: {condition: service_healthy}
+    restart: unless-stopped
+volumes:
+  desk-data:

@@ -1,0 +1,23 @@
+# 端到端测试使用临时数据，并将 Web 端口限制在本机。
+services:
+  db:
+    volumes: !reset []
+    tmpfs: [/var/lib/postgresql/data]
+  web:
+    ports: !override ["127.0.0.1:18310:80"]
+  init:
+    image: orderdesk-e2e-api:local
+    environment:
+      MODEL_MODE: offline
+  api:
+    image: orderdesk-e2e-api:local
+    environment:
+      DEMO_MODE: "true"
+      MODEL_MODE: offline
+  worker:
+    image: orderdesk-e2e-api:local
+    environment:
+      MODEL_MODE: offline
+      MODEL_URL: ""
+      MODEL_KEY: ""
+      MODEL_ID: ""

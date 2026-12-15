@@ -1,0 +1,180 @@
+import { test, expect } from '@playwright/test'
+import { randomUUID } from 'node:crypto'
+
+const btn = (scope, name) => scope.getByRole('button', { name, exact: true })
+const badge = (page) => page.locator('.reader-head .badge')
+const dialog = (page) => page.getByRole('dialog')
+let pageErrors
+
+test.beforeEach(async ({ page }) => {
+  pageErrors = []
+  page.on('pageerror', (error) => pageErrors.push(error.message))
+})
+test.afterEach(() => expect(pageErrors).toEqual([]))
+
+async function createMail(request, order, body) {
+  const response = await request.post('/api/requests', {
+    data: {
+      source_id: randomUUID(),
+      order_code: order,
+      subject: '测试来信 ' + body,
+      sender: '演示采购员',
+      body,
+    },
+  })
+  expect(response.ok()).toBeTruthy()
+  return (await response.json()).id
+}
+async function approve(page, note = '') {
+  await btn(page, '审核通过').click()
+  await expect(btn(page, '确认更新订单')).toBeDisabled()
+  await dialog(page).getByRole('checkbox').check()
+  if (note) {
+    await expect(btn(page, '确认更新订单')).toBeDisabled()
+    await dialog(page).getByRole('textbox').fill(note)
+  }
+  await btn(page, '确认更新订单').click()
+}
+
+test('核对原文、变更、还原和未提交提醒，笔记本首屏能看到总额', async ({ page }) => {
+  await page.goto('/inbox/1?group=pending')
+  await expect(badge(page)).toHaveText('待审核')
+  await expect(page.locator('.origin')).toContainText('原文引用 3 处')
+  await expect(page.locator('.grand')).toContainText('¥67,980')
+  await expect(page.locator('.grand')).toBeInViewport({ ratio: 1 })
+  await page.locator('[data-quote="LT-042"]').click()
+  await expect(page.locator('[data-row="LT-042"]')).toHaveClass(/focused/)
+  await btn(page, '24').click()
+  await expect(page.locator('[data-quote="PD-116"]')).toHaveClass(/highlight/)
+  await page.getByLabel('只看变更').check()
+  await expect(page.locator('.rows [data-row]')).toHaveCount(2)
+  await btn(page, '编辑').click()
+  await page.getByLabel('折光台灯数量').fill('121')
+  await expect(page.locator('.grand')).toContainText('¥68,248')
+  page.once('dialog', (message) => message.dismiss())
+  await btn(page, '下一封').click()
+  await expect(page.getByLabel('折光台灯数量')).toHaveValue('121')
+  await btn(page, '还原建议').click()
+  await expect(page.locator('.grand')).toContainText('¥67,980')
+})
+
+test('录入新信，等待后台提取，修改后审批并从台账回看', async ({ page }) => {
+  await page.goto('/')
+  await btn(page, '录入来信').click()
+  await page.getByLabel('关联订单').selectOption('PO-2612-045')
+  await btn(page, '填入示例').click()
+  await btn(page, '提交提取').click()
+  await expect(page.locator('h1')).toContainText('PO-2612-045 数量调整申请')
+  await expect(badge(page)).toHaveText('待审核')
+  await btn(page, '编辑').click()
+  await page.getByLabel('半月壁灯数量').fill('41')
+  await btn(page, '完成编辑').click()
+  await approve(page)
+  await expect(badge(page)).toHaveText('已通过')
+  await expect(page.locator('.corrections')).toContainText('半月壁灯 40 → 41')
+  await page.getByText('查看订单台账').click()
+  await expect(page.locator('h1')).toContainText('v2')
+  await expect(page.locator('tbody tr').first()).toContainText('41')
+  await page.locator('.ledger-row').filter({ hasText: '数量调整申请' }).click()
+  await page.reload()
+  await expect(badge(page)).toHaveText('已通过')
+  await btn(page, '处理记录').click()
+  await expect(page.locator('.events')).toContainText('审核通过')
+})
+
+test('模糊来信重新提取后仍需手填数量、核实依据', async ({ page, request }) => {
+  const id = await createMail(request, 'PO-2612-047', '半月壁灯可能还需要增加一些，待确认。')
+  await page.goto('/inbox/' + id)
+  await expect(badge(page)).toHaveText('待核实')
+  await expect(btn(page, '审核通过')).toBeDisabled()
+  await btn(page, '重新提取').click()
+  await btn(dialog(page), '重新提取').click()
+  await expect
+    .poll(async () => (await (await request.get('/api/requests/' + id)).json()).attempt)
+    .toBe(2)
+  await expect(badge(page)).toHaveText('待核实')
+  await btn(page, '编辑').click()
+  await page.getByLabel('半月壁灯数量').fill('134')
+  await approve(page, '模拟客户电话确认 134 盏')
+  await expect(page.locator('.decision-note')).toContainText('模拟客户电话确认 134 盏')
+})
+
+test('驳回需要原因，保留原订单和申请记录', async ({ page, request }) => {
+  const id = await createMail(request, 'PO-2612-044', '请修改材质。')
+  await page.goto('/inbox/' + id)
+  await btn(page, '驳回').click()
+  await expect(btn(page, '确认驳回')).toBeDisabled()
+  await page.getByLabel('驳回原因').fill('规格变更另行处理')
+  await btn(page, '确认驳回').click()
+  await expect(badge(page)).toHaveText('已驳回')
+  await expect(page.locator('.decision-note')).toContainText('规格变更另行处理')
+  const order = (await (await request.get('/api/orders/PO-2612-044')).json()).order
+  expect(order.version).toBe(1)
+})
+
+test('另一审批抢先提交，旧页面收到 409，核对最新版本后保留前一次改动', async ({
+  page,
+  request,
+}) => {
+  const id = await createMail(request, 'PO-2612-046', '折光台灯改为 45 盏。')
+  await page.goto('/inbox/' + id)
+  await expect(badge(page)).toHaveText('待审核')
+  const first = (await (await request.get('/api/requests/3')).json()).base
+  const result = await request.post('/api/requests/3/decision', {
+    data: {
+      action: 'approve',
+      attempt: 1,
+      version: 1,
+      acknowledge: true,
+      due: first.due,
+      quantities: { 'LT-042': 40, 'WL-008': 0, 'LT-071': 65 },
+    },
+  })
+  expect(result.ok()).toBeTruthy()
+  await approve(page)
+  await expect(dialog(page).getByRole('alert')).toContainText('订单已被其他申请修改')
+  await btn(page, '重新加载').click()
+  await expect(badge(page)).toHaveText('版本冲突')
+  await btn(page, '重新核对').click()
+  await expect(dialog(page)).toContainText('26 → 0')
+  await btn(page, '更新基准').click()
+  await expect(badge(page)).toHaveText('待核实')
+  await approve(page, '核对新基准后仅改台灯')
+  await expect(badge(page)).toHaveText('已通过')
+  const order = (await (await request.get('/api/orders/PO-2612-046')).json()).order
+  expect(order.version).toBe(3)
+  expect(order.items.map((x) => x.qty)).toEqual([45, 0, 65])
+})
+
+test('切换只读角色，隐藏所有写入口，允许搜索和查看历史', async ({ page }) => {
+  await page.goto('/inbox/1')
+  await btn(page, '当前账号').click()
+  await btn(page, '周文 · 只读').click()
+  await expect(page.getByText('只读视图')).toBeVisible()
+  for (const text of ['编辑', '审核通过', '驳回', '录入来信'])
+    await expect(btn(page, text)).toHaveCount(0)
+  await page.getByLabel('搜索来信').fill('栖木')
+  await expect(page.locator('.letter')).toHaveCount(1)
+  await btn(page, '处理记录').click()
+  await expect(page.locator('.events')).toContainText('录入来信')
+})
+
+test('手机端从列表核对、编辑、打开确认框、还原、返回和查看台账', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/')
+  await page.locator('.letter').filter({ hasText: '栖木空间设计' }).click()
+  await expect(page.locator('h1')).toContainText('春熙路')
+  await page.locator('[data-quote="LT-042"]').click()
+  await btn(page, '编辑').click()
+  await page.getByLabel('折光台灯数量').fill('115')
+  await btn(page, '审核通过').click()
+  await expect(dialog(page)).toContainText('80 → 115')
+  await btn(dialog(page), '取消').click()
+  await btn(page, '还原建议').click()
+  await btn(page, '返回来信').click()
+  await expect(page.locator('.letter').first()).toBeVisible()
+  await page.getByRole('link', { name: '订单台账' }).click()
+  await page.getByRole('link', { name: 'PO-2612-048' }).click()
+  await expect(page.locator('h1')).toContainText('栖木空间设计')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+})
