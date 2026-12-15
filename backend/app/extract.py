@@ -31,7 +31,7 @@ def offline(body, items):
         )
         if '取消' in text:
             amounts.append('0')
-        if re.search('可能|暂不|不要|待定|大概|或者|预计|能否|不确定|再确认|待确认', text):
+        if re.search('可能|暂不|不要|待定|大概|或者|预计|能否|不确定|再确认|待确认|不一定|估计|暂缓', text):
             ambiguous = True
             continue
         if len(products) == 1 and len(amounts) == 1:
@@ -104,7 +104,7 @@ def evidence_sentence(body, quote):
     for sentence in re.split(r'[；;。！\n]', body):
         if quote in sentence:
             if re.search(
-                r'不要|不用|不再|暂不|不\s*取消|勿|不能|不确定|待确认|可能|待定|能否|请问|[?？]',
+                r'不要|不用|不再|暂不|不\s*取消|勿|不能|不确定|待确认|可能|待定|能否|请问|不一定|估计|暂缓|[?？]',
                 sentence,
             ):
                 return None
@@ -209,3 +209,4 @@ def assess(raw: Extraction, body, base, code):
         'warnings': list(dict.fromkeys(warnings)),
         'raw': raw.model_dump(mode='json'),
     }
+

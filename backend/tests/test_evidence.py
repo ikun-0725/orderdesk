@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.db import today
-from app.extract import assess
+from app.extract import assess, offline
 from app.schemas import Extraction, Review
 
 BASE = {
@@ -98,3 +98,33 @@ def test_later_withdrawal_blocks_both_date_and_quantity(suffix):
     result = assess(raw, f'{quote}。{delivery}。{suffix}', BASE, 'PO-2612-048')
     assert not result['lines'] and not result['delivery'] and result['warnings']
     assert result['raw']['lines'][0]['qty'] == 120
+
+@pytest.mark.parametrize('source', ['offline', 'model'])
+@pytest.mark.parametrize(
+    'body',
+    [
+        '折光台灯不一定改为 120 盏。',
+        '折光台灯估计改成 120 盏。',
+        '折光台灯暂缓确认，改为 120 盏。',
+    ],
+)
+def test_uncertain_quantity_is_not_prefilled(body, source):
+    if source == 'offline':
+        raw = offline(body, BASE['items'])
+    else:
+        raw = Extraction(
+            lines=[
+                {
+                    'sku': 'LT-042',
+                    'qty': 120,
+                    'quote': body.rstrip('。'),
+                }
+            ],
+            delivery=None,
+            uncertainty=None,
+        )
+
+    result = assess(raw, body, BASE, 'PO-2612-048')
+
+    assert result['lines'] == []
+    assert result['warnings']
