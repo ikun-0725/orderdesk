@@ -80,6 +80,27 @@ def test_seed_idempotent_and_inbox_search():
     assert len(client.get('/api/orders').json()) == 8
 
 
+def test_invalid_filter_returns_validation_error():
+    response = client.get('/api/requests?group=unknown')
+    assert response.status_code == 422
+    assert '未知筛选项' in response.json()['detail']
+
+
+def test_blank_body_returns_field_error():
+    payload = incoming().model_dump() | {'body': ''}
+    response = client.post('/api/requests', json=payload)
+    assert response.status_code == 422
+    body = response.json()
+    assert body['detail'] == '输入不符合约束，请检查必填项、数量和日期'
+    assert any('body' in field for field in body['fields'])
+
+
+def test_missing_request_returns_not_found():
+    response = client.get('/api/requests/99999')
+    assert response.status_code == 404
+    assert '记录不存在' in response.json()['detail']
+
+
 def test_concurrent_inbox_deduplication_and_different_content():
     def deliver():
         with Session.begin() as db:
