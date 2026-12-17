@@ -135,6 +135,10 @@ def test_expired_attempt_cannot_write_over_new_result():
 
 
 def test_atomic_approval_and_idempotent_replay():
+    forged = command().model_dump(mode='json')
+    forged['actor'] = '伪造的审核员'
+    assert client.post('/api/requests/1/decision', json=forged).status_code == 422
+
     first, second = parallel(lambda: submit(1, command()), lambda: submit(1, command()))
     assert sorted([first.json()['replayed'], second.json()['replayed']]) == [False, True]
     assert submit(1, command(99)).status_code == 409
@@ -142,6 +146,11 @@ def test_atomic_approval_and_idempotent_replay():
     assert r['decision']['delta'] == 268000 and r['order']['version'] == 2
     assert r['base']['items'][0]['qty'] == 80 and r['proposal']['lines'][0]['qty'] == 120
     assert sum(ev['action'] == 'approved' for ev in r['events']) == 1
+    approved = [ev for ev in r['events'] if ev['action'] == 'approved']
+    assert len(approved) == 1
+    assert r['decision']['actor'] == '林知夏'
+    assert approved[0]['actor'] == '林知夏'
+    assert r['decision']['actor'] == approved[0]['actor']
 
 
 def test_parallel_orders_conflict_rebase_and_note():
