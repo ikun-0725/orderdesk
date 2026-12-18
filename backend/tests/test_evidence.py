@@ -128,6 +128,12 @@ def test_uncertain_quantity_is_not_prefilled(body, source):
 
     assert result['lines'] == []
     assert result['warnings']
+    assert result['raw'] == raw.model_dump(mode='json')
+    if source == 'offline':
+        assert raw.lines == []
+        assert raw.uncertainty
+    else:
+        assert raw.lines[0].qty == 120
 
 
 @pytest.mark.parametrize('source', ['offline', 'model'])
