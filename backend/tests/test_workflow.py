@@ -306,3 +306,11 @@ def test_bad_remote_result_quarantined(monkeypatch):
     monkeypatch.setattr(extract, 'remote', broken)
     worker.process(worker.claim())
     assert take(uid).state == 'manual' and take(uid).decision is None
+
+
+def test_partial_cancel_reaches_manual_review_without_zeroing_the_order():
+    uid = queue(body='请取消折光台灯中的10盏。')
+    assert worker.process(worker.claim())
+    detail = client.get(f'/api/requests/{uid}').json()
+    assert detail['state'] == 'manual' and detail['proposal']['lines'] == []
+    assert detail['order'] == detail['base'] and detail['decision'] is None

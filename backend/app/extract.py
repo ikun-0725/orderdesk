@@ -16,6 +16,25 @@ quote 必须是邮件正文中同时包含商品名或 SKU 和目标数量的连
 未提及的行忽略。无日期时 delivery 为 null。歧义、增量、新品、改价或与绑定订单不符时写入 uncertainty，否则为 null。"""
 
 
+def cancels_entire_line(sentence, item):
+    # “取消其中十盏”和“取消变更”都不能把整行清零。
+    product = rf"(?:{re.escape(item['name'])}|{re.escape(item['sku'])})"
+    parts = re.split('[，,]', sentence.strip(' 。；;！\n'))
+    # 前半句只允许背景说明，不能把限制范围的条件一起忽略。
+    if len(parts) > 1 and not re.fullmatch(
+        r'[^，,取消不如若仅只除\d]*(?:有调整|已调整|有变动|已变更)', parts[0].strip()
+    ):
+        return False
+    if len(parts) > 2:
+        return False
+    return bool(
+        re.fullmatch(
+            rf'(?:(?:请|麻烦)?\s*(?:全部)?取消\s*{product}|{product}\s*(?:请)?(?:全部)?取消)',
+            parts[-1].strip(),
+        )
+    )
+
+
 def offline(body, items):
     """用固定表达提取变更建议，供离线使用。"""
     lines, dates = [], []
@@ -30,6 +49,9 @@ def offline(body, items):
             text,
         )
         if '取消' in text:
+            if len(products) != 1 or not cancels_entire_line(text, products[0]):
+                ambiguous = True
+                continue
             amounts.append('0')
         if re.search('可能|暂不|不要|待定|大概|或者|预计|能否|不确定|再确认|待确认|不一定|估计|暂缓', text):
             ambiguous = True
@@ -132,7 +154,7 @@ def supports_line(line, body, items):
     ):
         return False
     if not line.qty:
-        return '取消' in line.quote
+        return '取消' in line.quote and cancels_entire_line(sentence, items[line.sku])
     if '取消' in sentence:
         return False
     # 同时核对引文和完整句子，避免截断数字被当成有效证据。
@@ -209,4 +231,3 @@ def assess(raw: Extraction, body, base, code):
         'warnings': list(dict.fromkeys(warnings)),
         'raw': raw.model_dump(mode='json'),
     }
-

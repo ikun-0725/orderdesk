@@ -128,3 +128,35 @@ def test_uncertain_quantity_is_not_prefilled(body, source):
 
     assert result['lines'] == []
     assert result['warnings']
+
+
+@pytest.mark.parametrize('source', ['offline', 'model'])
+@pytest.mark.parametrize('body', [
+    '请取消折光台灯中的10盏。',
+    '取消折光台灯的变更。',
+    '如果预算不足，请取消折光台灯。',
+    '仅取消其中十盏，请取消折光台灯。',
+])
+def test_partial_cancel_is_not_prefilled(body, source):
+    if source == 'offline':
+        raw = offline(body, BASE['items'])
+    else:
+        raw = Extraction(
+            lines=[dict(sku='LT-042', qty=0, quote=body.rstrip('。'))],
+            delivery=None,
+            uncertainty=None,
+        )
+    result = assess(raw, body, BASE, 'PO-2612-048')
+    assert result['lines'] == []
+    assert result['warnings']
+
+
+@pytest.mark.parametrize('body', [
+    '请取消折光台灯。',
+    '阅览区的照明方案有调整，请取消折光台灯。',
+])
+def test_full_cancel_still_prefills_zero(body):
+    raw = offline(body, BASE['items'])
+    result = assess(raw, body, BASE, 'PO-2612-048')
+    assert result['lines'][0]['qty'] == 0
+    assert not result['warnings']
