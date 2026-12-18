@@ -86,13 +86,14 @@ def test_invalid_filter_returns_validation_error():
     assert '未知筛选项' in response.json()['detail']
 
 
-def test_blank_body_returns_field_error():
-    payload = incoming().model_dump() | {'body': ''}
+@pytest.mark.parametrize('value', ['', '   '])
+def test_blank_body_returns_field_error(value):
+    payload = incoming().model_dump() | {'body': value}
     response = client.post('/api/requests', json=payload)
     assert response.status_code == 422
     body = response.json()
     assert body['detail'] == '输入不符合约束，请检查必填项、数量和日期'
-    assert any('body' in field for field in body['fields'])
+    assert body['fields'] == ['body.body']
 
 
 def test_missing_request_returns_not_found():
@@ -126,6 +127,8 @@ def test_expired_attempt_cannot_write_over_new_result():
     assert not worker.finish(old, error='too late')
     new = worker.claim()
     assert new.attempt == old.attempt + 1
+    assert not worker.finish(old, error='late during takeover')
+    assert take(uid).state == 'running'
     assert worker.process(new)
     assert not worker.finish(old, error='late')
     req = take(uid)
@@ -137,19 +140,20 @@ def test_expired_attempt_cannot_write_over_new_result():
 def test_atomic_approval_and_idempotent_replay():
     forged = command().model_dump(mode='json')
     forged['actor'] = '伪造的审核员'
-    assert client.post('/api/requests/1/decision', json=forged).status_code == 422
+    response = client.post('/api/requests/1/decision', json=forged)
+    assert response.status_code == 422 and response.json()['fields'] == ['body.actor']
+    assert take(1).decision is None
 
     first, second = parallel(lambda: submit(1, command()), lambda: submit(1, command()))
     assert sorted([first.json()['replayed'], second.json()['replayed']]) == [False, True]
     assert submit(1, command(99)).status_code == 409
+    assert submit(1, command(note='更改备注')).status_code == 409
     r = client.get('/api/requests/1').json()
     assert r['decision']['delta'] == 268000 and r['order']['version'] == 2
     assert r['base']['items'][0]['qty'] == 80 and r['proposal']['lines'][0]['qty'] == 120
-    assert sum(ev['action'] == 'approved' for ev in r['events']) == 1
     approved = [ev for ev in r['events'] if ev['action'] == 'approved']
     assert len(approved) == 1
     assert r['decision']['actor'] == '林知夏'
-    assert approved[0]['actor'] == '林知夏'
     assert r['decision']['actor'] == approved[0]['actor']
 
 
@@ -171,11 +175,11 @@ def test_transaction_rolls_back_if_audit_fails(monkeypatch):
     def bad_log(db, *args, **kwargs):
         db.add(Event(request_id=-99, actor='test', action='approved', detail='FK must fail'))
 
+    before = client.get('/api/requests/1').json()
     monkeypatch.setattr(workflow, 'record', bad_log)
     with pytest.raises(IntegrityError), Session.begin() as db:
         workflow.decide(db, 1, command(), 'test')
-    with Session() as db:
-        assert db.get(Request, 1).state == 'review' and db.get(Order, 'PO-2612-048').version == 1
+    assert client.get('/api/requests/1').json() == before
 
 
 def test_reject_is_terminal_and_order_unchanged():
@@ -252,6 +256,10 @@ def test_fake_model_evidence_duplicate_and_missing_keys():
     )
     result = extract.assess(raw, body, take(1).base, 'PO-2612-048')
     assert not result['lines'] and len(result['warnings']) >= 5
+    assert result['raw'] == raw.model_dump(mode='json')
+    assert any('其他订单号' in w for w in result['warnings'])
+    assert any('XX-000' in w for w in result['warnings'])
+    assert any('PD-116' in w and '多条' in w for w in result['warnings'])
 
 
 def test_remote_adapter_request_and_parse(monkeypatch):
