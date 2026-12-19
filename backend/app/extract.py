@@ -15,6 +15,102 @@ PROMPT = """你只提取客户对已绑定采购订单提出的明确改动。�
 quote 必须是邮件正文中同时包含商品名或 SKU 和目标数量的连续原文。日期同理，保留原文。
 未提及的行忽略。无日期时 delivery 为 null。歧义、增量、新品、改价或与绑定订单不符时写入 uncertainty，否则为 null。"""
 
+UNCERTAIN = re.compile(
+    r'可能|暂不|先不|不要|待定|大概|或者|预计|能否|不确定|再确认|待确认|不一定|估计|暂缓'
+    r'|无须|无需|不\s*需要|不必|不算|暂时不动|不执行|不用|不再|不\s*取消|勿|不能|请问|如果|假如|若|不改了|不调整|先别|暂且|是否|也许|[?？]'
+)
+TARGET = re.compile(
+    r'(?:调整[至为到]|改[成为到]|增至|减至|变更为|调[至为]|确认[为]?|需要|订购'
+    r'|(?:最终)?订货量[是为：:]|数量[是为：:]?)\s*(\d{1,5})(?![\d.])\s*(?:盏|件|套|台|个|支|只|把|$)'
+)
+DELIVERY_WORD = re.compile(r'交付|交期|交货|送达|到货')
+DATE = re.compile(r'(?<!\d)(20\d\d)[年./-](\d{1,2})[月./-](\d{1,2})(?!\d)')
+QUANTITY_UNCHANGED = re.compile(r'数量\s*(?:保持|维持)?不变|(?:按|照|维持|保留|恢复)\s*原(?:来)?数量')
+OTHER_ITEMS = re.compile(r'其余|其他|其它|剩下的')
+CANCEL_LIMIT = re.compile(
+    r'(?:不是|并非|并不是|并不需要)\s*(?:全部|整行|全数)|'
+    r'(?:其中|(?:只|仅)限(?:于)?|(?:只|仅)减去?|(?:只|仅)?退回?|取消|保留|剩余)\s*'
+    r'(?:其中\s*)?(?:[0-9零一二两三四五六七八九十百千万]+\s*(?:盏|件|套|台|个|支|只|把)|一?部分|一?半)'
+)
+
+
+def mentions(item, text) -> bool:
+    sku = re.escape(item['sku'])
+    return item['name'] in text or bool(re.search(rf'(?<![A-Za-z0-9-]){sku}(?![A-Za-z0-9-])', text))
+
+
+def quantity_corrections(sentence, items, proposed):
+    """更正未点名商品时，先暂停前文可能受影响的数量，不推算新值。"""
+    held = set()
+    subject = set()
+    for part in re.split(r'[，,]', sentence):
+        keys = {x['sku'] for x in items if mentions(x, part)}
+        if keys:
+            subject = keys if any(part.strip() in (x['sku'], x['name']) for x in items) else set()
+            if QUANTITY_UNCHANGED.search(part) or ('不变' in part and not DELIVERY_WORD.search(part)):
+                held.update(keys)
+        elif not OTHER_ITEMS.search(part) and (
+            QUANTITY_UNCHANGED.search(part)
+            or (not DELIVERY_WORD.search(part) and TARGET.search(part.strip()))
+        ):
+            held.update(subject or proposed)
+            subject = set()
+    return held
+
+
+def limited_cancellations(body, items):
+    """找出取消范围不清的商品，不根据相对数量推算最终值。"""
+    cancelled, limited = set(), set()
+    unassigned = False
+    for part in re.split(r'[，,、；;。！\n]', body):
+        limit = CANCEL_LIMIT.search(part)
+        if not limit and '取消' not in part:
+            continue
+        named = [item for item in items if mentions(item, part)]
+        if len(named) == 1 and cancels_entire_line(part, named[0]):
+            cancelled.add(named[0]['sku'])
+        elif named:
+            limited.update(item['sku'] for item in named)
+        elif limit or not DELIVERY_WORD.search(part):
+            unassigned = True
+    if unassigned:
+        limited.update(cancelled or {item['sku'] for item in items})
+    return limited
+
+
+def context_limits(body, items):
+    """候选可能只引用首句，按全文检查暂缓范围和重复提议。"""
+    blocked = limited_cancellations(body, items)
+    proposed = set()
+    pause_all = pause_date = False
+    date_count = 0
+    unchanged_date = False
+    for sentence in re.split(r'[；;。！\n]', body):
+        keys = {x['sku'] for x in items if mentions(x, sentence)}
+        delivery = bool(DELIVERY_WORD.search(sentence))
+        blocked.update(quantity_corrections(sentence, items, proposed))
+        if delivery and '不变' in sentence:
+            unchanged_date = True
+        if UNCERTAIN.search(sentence):
+            blocked.update(keys)
+            pause_date |= delivery
+            if not keys and not delivery:
+                pause_all = True
+        if TARGET.search(sentence.strip()) or '取消' in sentence:
+            blocked.update(keys & proposed)
+            proposed.update(keys)
+        if delivery:
+            dates = DATE.findall(sentence)
+            date_count += len(dates)
+            for parts in dates:
+                try:
+                    date(*map(int, parts))
+                except ValueError:
+                    pause_date = True
+    if date_count > 1 or (date_count and unchanged_date):
+        pause_date = True
+    return pause_all, blocked, pause_date, proposed
+
 
 def cancels_entire_line(sentence, item):
     # “取消其中十盏”和“取消变更”都不能把整行清零。
@@ -43,29 +139,37 @@ def offline(body, items):
         text = text.strip()
         if not text:
             continue
-        products = [x for x in items if x['sku'] in text or x['name'] in text]
-        amounts = re.findall(
-            r'(?:调整[至为到]|改[成为到]|增至|减至|变更为|调[至为]|确认[为]?|需要|订购|(?:最终)?订货量[是为：:]|数量[是为：:]?)\s*(\d{1,5})(?![\d.])\s*(?:盏|件|套|台|个|支|只|把|$)',
-            text,
-        )
+        if len(text) > 500:
+            ambiguous = True
+            continue
+        products = [x for x in items if mentions(x, text)]
+        amounts = TARGET.findall(text)
         if '取消' in text:
             if len(products) != 1 or not cancels_entire_line(text, products[0]):
                 ambiguous = True
                 continue
             amounts.append('0')
-        if re.search('可能|暂不|不要|待定|大概|或者|预计|能否|不确定|再确认|待确认|不一定|估计|暂缓', text):
+        if UNCERTAIN.search(text):
             ambiguous = True
             continue
         if len(products) == 1 and len(amounts) == 1:
             lines.append(Line(sku=products[0]['sku'], qty=int(amounts[0]), quote=text))
         elif products or amounts:
             ambiguous = True
-        if re.search('交付|到货|交期|交货|送达', text):
-            found = re.findall(r'(20\d\d)[年./-](\d{1,2})[月./-](\d{1,2})', text)
+        if DELIVERY_WORD.search(text):
+            found = DATE.findall(text)
             if len(found) == 1:
-                dates.append(Delivery(due=date(*map(int, found[0])), quote=text))
+                try:
+                    due = date(*map(int, found[0]))
+                except ValueError:
+                    ambiguous = True
+                    continue
+                dates.append(Delivery(due=due, quote=text))
             elif '不变' not in text:
                 ambiguous = True
+    if len(lines) > 30:
+        lines = []
+        ambiguous = True
     return Extraction(
         lines=lines,
         delivery=dates[0] if len(dates) == 1 else None,
@@ -125,10 +229,7 @@ def evidence_sentence(body, quote):
         return None
     for sentence in re.split(r'[；;。！\n]', body):
         if quote in sentence:
-            if re.search(
-                r'不要|不用|不再|暂不|不\s*取消|勿|不能|不确定|待确认|可能|待定|能否|请问|不一定|估计|暂缓|[?？]',
-                sentence,
-            ):
+            if UNCERTAIN.search(sentence):
                 return None
             return sentence
     return None
@@ -139,23 +240,26 @@ def supports_line(line, body, items):
     if not sentence:
         return False
 
-    def mentions(item, text):
-        sku = re.escape(item['sku'])
-        return item['name'] in text or re.search(rf'(?<![A-Za-z0-9-]){sku}(?![A-Za-z0-9-])', text)
-
     # 引文中的商品必须与本次变更的 SKU 对应。
     if not mentions(items[line.sku], line.quote):
         return False
     if any(key != line.sku and mentions(item, sentence) for key, item in items.items()):
         return False
     if re.search(
-        '单价|金额|元|折扣|百分比|%|开票|另加|追加|增加|减少|再加|再减|多订|少订|补订|[+＋]',
+        '不变|原有|原先|原本|原数量|^原.+数量|库存|现有|当前数量|单价|金额|元|折扣|百分比|%'
+        '|开票|另加|追加|增加|减少|再加|再减|多订|少订|补订|[+＋]',
         sentence,
     ):
         return False
     if not line.qty:
         return '取消' in line.quote and cancels_entire_line(sentence, items[line.sku])
-    if '取消' in sentence:
+    targets = TARGET.findall(sentence.strip())
+    if (
+        '取消' in sentence
+        or len(targets) != 1
+        or int(targets[0]) != line.qty
+        or not TARGET.search(line.quote.rstrip('。；;！？ '))
+    ):
         return False
     # 同时核对引文和完整句子，避免截断数字被当成有效证据。
     units = r'(?:盏|件|套|台|个|支|只|把|$)'
@@ -169,7 +273,11 @@ def supports_line(line, body, items):
 
 def supports_delivery(delivery, body):
     sentence = evidence_sentence(body, delivery.quote)
-    if not sentence or not re.search('交付|到货|交期|交货|送达', sentence):
+    if not sentence or not DELIVERY_WORD.search(delivery.quote):
+        return False
+    if not DELIVERY_WORD.search(sentence):
+        return False
+    if re.search('开票|付款|结算|下单|不变|原交期|原定|原计划', sentence):
         return False
     target = delivery.due
     pattern = rf'(?<!\d){target.year}[年./-]0?{target.month}[月./-]0?{target.day}(?!\d)'
@@ -193,6 +301,9 @@ def assess(raw: Extraction, body, base, code):
     withdrawn = bool(re.search('作废|撤销|撤回|忽略上|以原单为准|取消上述变更', body))
     if withdrawn:
         warnings.append('正文可能撤回了先前的要求，已停止预填，请核对最终意图')
+    pause_all, blocked, pause_date, proposed = context_limits(body, base['items'])
+    if pause_all or blocked or pause_date:
+        warnings.append('存在暂缓、冲突或不明确的内容，请核对原文')
     seen = set()
     for line in raw.lines:
         sku, qty = line.sku, line.qty
@@ -205,7 +316,7 @@ def assess(raw: Extraction, body, base, code):
             warnings.append(f'{sku} 出现多条变更，需人工核对')
             continue
         seen.add(sku)
-        if not supports_line(line, body, items):
+        if sku in blocked or not supports_line(line, body, items):
             warnings.append(f'{sku} 缺少对应数量的原文依据，未预填')
             continue
         if qty == item['qty']:
@@ -214,14 +325,16 @@ def assess(raw: Extraction, body, base, code):
         if qty > 2 * item['qty']:
             warnings.append(f'{sku} 调整后超过原数量两倍')
         lines.append(line.model_dump())
+    for sku in sorted(proposed - seen - blocked):
+        warnings.append(f'{sku} 原文有变更表述，候选可能遗漏，请核对')
     delivery = None
     if raw.delivery:
         target = raw.delivery.due
-        if target < today() or not supports_delivery(raw.delivery, body):
+        if pause_date or target < today() or not supports_delivery(raw.delivery, body):
             warnings.append('交期缺少明确原文依据或已过期，未预填')
         elif target.isoformat() != base['due']:
             delivery = raw.delivery.model_dump(mode='json')
-    if other_order or withdrawn:
+    if other_order or withdrawn or pause_all:
         lines, delivery = [], None
     if not lines and not delivery:
         warnings.append('未识别出可直接采用的改动，请手动填写或驳回')
