@@ -27,6 +27,11 @@ DELIVERY_WORD = re.compile(r'交付|交期|交货|送达|到货')
 DATE = re.compile(r'(?<!\d)(20\d\d)[年./-](\d{1,2})[月./-](\d{1,2})(?!\d)')
 QUANTITY_UNCHANGED = re.compile(r'数量\s*(?:保持|维持)?不变|(?:按|照|维持|保留|恢复)\s*原(?:来)?数量')
 OTHER_ITEMS = re.compile(r'其余|其他|其它|剩下的')
+DELIVERY_CHANGE = r'(?:整单)?(?:交期|交付|交货|到货|送达)(?:日期|时间)?(?:的)?(?:调整|变更|修改|更改)?'
+DELIVERY_WITHDRAWAL = re.compile(
+    rf'(?:请)?(?:取消|撤回|撤销|作废)\s*{DELIVERY_CHANGE}'
+    rf'|{DELIVERY_CHANGE}\s*(?:请)?(?:取消|撤回|撤销|作废|按原计划|维持原定日期)'
+)
 CANCEL_LIMIT = re.compile(
     r'(?:不是|并非|并不是|并不需要)\s*(?:全部|整行|全数)|'
     r'(?:其中|(?:只|仅)限(?:于)?|(?:只|仅)减去?|(?:只|仅)?退回?|取消|保留|剩余)\s*'
@@ -37,6 +42,15 @@ CANCEL_LIMIT = re.compile(
 def mentions(item, text) -> bool:
     sku = re.escape(item['sku'])
     return item['name'] in text or bool(re.search(rf'(?<![A-Za-z0-9-]){sku}(?![A-Za-z0-9-])', text))
+
+
+def message_withdrawn(body):
+    # 只排除明确针对交期的短句。其余位置出现整单撤回词仍需拦截。
+    return any(
+        re.search('作废|撤销|撤回|忽略上|以原单为准|取消上述变更', part)
+        and not DELIVERY_WITHDRAWAL.fullmatch(part.strip())
+        for part in re.split(r'[，,；;。！\n]', body)
+    )
 
 
 def quantity_corrections(sentence, items, proposed):
@@ -89,8 +103,12 @@ def context_limits(body, items):
         keys = {x['sku'] for x in items if mentions(x, sentence)}
         delivery = bool(DELIVERY_WORD.search(sentence))
         blocked.update(quantity_corrections(sentence, items, proposed))
-        if delivery and '不变' in sentence:
+        if delivery and any(
+            DELIVERY_WORD.search(part) and '不变' in part for part in re.split('[，,]', sentence)
+        ):
             unchanged_date = True
+        if delivery and DELIVERY_WITHDRAWAL.search(sentence):
+            pause_date = True
         if UNCERTAIN.search(sentence):
             blocked.update(keys)
             pause_date |= delivery
@@ -131,11 +149,31 @@ def cancels_entire_line(sentence, item):
     )
 
 
+def quantity_clauses(sentence, items):
+    """仅拆分两条完整、商品不同的数量指令，避免把条件或否定词切掉。"""
+    parts = [part.strip() for part in re.split('[，,]', sentence)]
+    if len(parts) != 2 or len(sentence.strip()) > 500:
+        return [sentence]
+    seen = set()
+    for part in parts:
+        named = [item for item in items if mentions(item, part)]
+        if len(named) != 1 or named[0]['sku'] in seen:
+            return [sentence]
+        item = named[0]
+        product = item['name'] if part.startswith(item['name']) else item['sku']
+        if not part.startswith(product) or not TARGET.fullmatch(part[len(product):].strip()):
+            return [sentence]
+        seen.add(item['sku'])
+    return parts
+
+
 def offline(body, items):
     """用固定表达提取变更建议，供离线使用。"""
     lines, dates = [], []
     ambiguous = False
-    for text in re.split(r'[；;。！？\n]', body):
+    sentences = re.split(r'[；;。！？\n]', body)
+    parts = (part for sentence in sentences for part in quantity_clauses(sentence, items))
+    for text in parts:
         text = text.strip()
         if not text:
             continue
@@ -243,6 +281,11 @@ def supports_line(line, body, items):
     # 引文中的商品必须与本次变更的 SKU 对应。
     if not mentions(items[line.sku], line.quote):
         return False
+    clauses = quantity_clauses(sentence, items.values())
+    if len(clauses) == 2:
+        if line.quote.strip() not in clauses:
+            return False
+        sentence = line.quote.strip()
     if any(key != line.sku and mentions(item, sentence) for key, item in items.items()):
         return False
     if re.search(
@@ -298,11 +341,13 @@ def assess(raw: Extraction, body, base, code):
     if other_order:
         warnings.append('邮件中出现其他订单号，已停止预填，请核对绑定订单')
     # 后文可能撤回前面的要求，因此还要检查整封来信。
-    withdrawn = bool(re.search('作废|撤销|撤回|忽略上|以原单为准|取消上述变更', body))
+    withdrawn = message_withdrawn(body)
     if withdrawn:
         warnings.append('正文可能撤回了先前的要求，已停止预填，请核对最终意图')
     pause_all, blocked, pause_date, proposed = context_limits(body, base['items'])
-    if pause_all or blocked or pause_date:
+    if pause_date:
+        warnings.append('交期有冲突、撤回或无效日期，请核对原文')
+    if pause_all or blocked:
         warnings.append('存在暂缓、冲突或不明确的内容，请核对原文')
     seen = set()
     for line in raw.lines:
