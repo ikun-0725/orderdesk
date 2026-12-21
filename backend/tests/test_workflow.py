@@ -380,3 +380,40 @@ def test_clear_evidence_enters_review():
     assert [(line['sku'], line['qty']) for line in detail['proposal']['lines']] == [
         ('LT-042', 100)
     ]
+
+
+@pytest.mark.parametrize('body,original', [
+    ('折光台灯改为120盏。实际改为90盏。', 120),
+    ('折光台灯改为120盏。数量不变。', 120),
+    ('请取消折光台灯。不是全部。', 0),
+    ('请取消折光台灯。只退10盏，剩下的照旧。', 0),
+])
+def test_corrected_quantity_requires_confirmation(body, original):
+    uid = queue(body=body)
+    assert worker.process(worker.claim())
+    req = take(uid)
+    assert req.state == 'manual' and req.proposal['warnings']
+    assert req.proposal['lines'] == []
+    assert req.proposal['raw']['lines'][0]['qty'] == original
+    refused = submit(uid, command(90))
+    assert refused.status_code == 422 and '核实依据' in refused.json()['detail']
+    detail = client.get(f'/api/requests/{uid}').json()
+    assert detail['order'] == detail['base'] and detail['decision'] is None
+
+
+def test_delivery_withdrawal_keeps_original_due_on_approval():
+    due = today() + timedelta(days=23)
+    uid = queue(body=f'折光台灯改为120盏。交期改为{due}。取消交期调整。')
+    assert worker.process(worker.claim())
+    req = take(uid)
+    assert req.state == 'manual' and req.proposal['delivery'] is None
+    assert req.proposal['raw']['delivery']['due'] == due.isoformat()
+    assert [x['qty'] for x in req.proposal['lines']] == [120]
+    assert submit(uid, command(120)).status_code == 422
+    data = command(120, note='已核实只改台灯数量，保留原交期')
+    assert submit(uid, data).status_code == 200
+    detail = client.get(f'/api/requests/{uid}').json()
+    assert detail['order']['due'] == req.base['due']
+    assert detail['order']['version'] == req.base['version'] + 1
+    assert next(x for x in detail['order']['items'] if x['sku'] == 'LT-042')['qty'] == 120
+    assert sum(e['action'] == 'approved' for e in detail['events']) == 1
