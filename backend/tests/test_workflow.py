@@ -322,3 +322,61 @@ def test_partial_cancel_reaches_manual_review_without_zeroing_the_order():
     detail = client.get(f'/api/requests/{uid}').json()
     assert detail['state'] == 'manual' and detail['proposal']['lines'] == []
     assert detail['order'] == detail['base'] and detail['decision'] is None
+
+
+def test_cancel_limit_requires_verification_before_approval():
+    uid = queue(body='请取消折光台灯。只取消其中10盏。')
+    assert worker.process(worker.claim())
+    detail = client.get(f'/api/requests/{uid}').json()
+    assert detail['state'] == 'manual'
+    assert detail['proposal']['lines'] == [] and detail['proposal']['warnings']
+    assert detail['proposal']['raw']['lines'][0]['qty'] == 0
+    assert detail['order'] == detail['base'] and detail['decision'] is None
+
+    assert next(x for x in detail['order']['items'] if x['sku'] == 'LT-042')['qty'] == 80
+    refused = submit(uid, command(70))
+    assert refused.status_code == 422 and '核实依据' in refused.json()['detail']
+    assert client.get(f'/api/requests/{uid}').json() == detail
+    assert submit(uid, command(70, note='客户确认取消10盏，保留70盏')).status_code == 200
+    done = client.get(f'/api/requests/{uid}').json()
+    assert next(x for x in done['order']['items'] if x['sku'] == 'LT-042')['qty'] == 70
+    assert done['order']['version'] == detail['base']['version'] + 1
+    assert sum(e['action'] == 'approved' for e in done['events']) == 1
+
+
+def test_mixed_evidence_requires_manual_review():
+    uid = queue(body='折光台灯改为120盏。浮岛吊灯暂缓确认。')
+    assert worker.process(worker.claim())
+    detail = client.get(f'/api/requests/{uid}').json()
+    assert detail['state'] == 'manual'
+    assert [(line['sku'], line['qty']) for line in detail['proposal']['lines']] == [
+        ('LT-042', 120)
+    ]
+    assert detail['proposal']['warnings']
+    assert detail['order'] == detail['base']
+    assert detail['decision'] is None
+
+    refused = submit(uid, command(120))
+    assert refused.status_code == 422 and '核实依据' in refused.json()['detail']
+    unchanged = client.get(f'/api/requests/{uid}').json()
+    assert unchanged == detail
+
+    accepted = submit(uid, command(120, note='已电话核实'))
+    assert accepted.status_code == 200
+    done = client.get(f'/api/requests/{uid}').json()
+    assert done['order']['version'] == detail['order']['version'] + 1
+    assert next(x for x in done['order']['items'] if x['sku'] == 'LT-042')['qty'] == 120
+    assert next(x for x in done['order']['items'] if x['sku'] == 'PD-116')['qty'] == 32
+    approvals = [event for event in done['events'] if event['action'] == 'approved']
+    assert len(approvals) == 1
+    assert approvals[0]['payload']['command']['note'] == '已电话核实'
+
+
+def test_clear_evidence_enters_review():
+    uid = queue(body='折光台灯改为100盏。')
+    assert worker.process(worker.claim())
+    detail = client.get(f'/api/requests/{uid}').json()
+    assert detail['state'] == 'review'
+    assert [(line['sku'], line['qty']) for line in detail['proposal']['lines']] == [
+        ('LT-042', 100)
+    ]
