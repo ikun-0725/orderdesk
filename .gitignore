@@ -19,3 +19,6 @@
 .ruff_cache
 /.idea/
 /.vscode/
+
+# Local planning notes
+/OrderDesk第一周打磨计划-2026-12-16至22.md

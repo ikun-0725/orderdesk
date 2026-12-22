@@ -80,6 +80,28 @@ def test_seed_idempotent_and_inbox_search():
     assert len(client.get('/api/orders').json()) == 8
 
 
+def test_invalid_filter_returns_validation_error():
+    response = client.get('/api/requests?group=unknown')
+    assert response.status_code == 422
+    assert '未知筛选项' in response.json()['detail']
+
+
+@pytest.mark.parametrize('value', ['', '   '])
+def test_blank_body_returns_field_error(value):
+    payload = incoming().model_dump() | {'body': value}
+    response = client.post('/api/requests', json=payload)
+    assert response.status_code == 422
+    body = response.json()
+    assert body['detail'] == '输入不符合约束，请检查必填项、数量和日期'
+    assert body['fields'] == ['body.body']
+
+
+def test_missing_request_returns_not_found():
+    response = client.get('/api/requests/99999')
+    assert response.status_code == 404
+    assert '记录不存在' in response.json()['detail']
+
+
 def test_concurrent_inbox_deduplication_and_different_content():
     def deliver():
         with Session.begin() as db:
@@ -105,6 +127,8 @@ def test_expired_attempt_cannot_write_over_new_result():
     assert not worker.finish(old, error='too late')
     new = worker.claim()
     assert new.attempt == old.attempt + 1
+    assert not worker.finish(old, error='late during takeover')
+    assert take(uid).state == 'running'
     assert worker.process(new)
     assert not worker.finish(old, error='late')
     req = take(uid)
@@ -114,13 +138,23 @@ def test_expired_attempt_cannot_write_over_new_result():
 
 
 def test_atomic_approval_and_idempotent_replay():
+    forged = command().model_dump(mode='json')
+    forged['actor'] = '伪造的审核员'
+    response = client.post('/api/requests/1/decision', json=forged)
+    assert response.status_code == 422 and response.json()['fields'] == ['body.actor']
+    assert take(1).decision is None
+
     first, second = parallel(lambda: submit(1, command()), lambda: submit(1, command()))
     assert sorted([first.json()['replayed'], second.json()['replayed']]) == [False, True]
     assert submit(1, command(99)).status_code == 409
+    assert submit(1, command(note='更改备注')).status_code == 409
     r = client.get('/api/requests/1').json()
     assert r['decision']['delta'] == 268000 and r['order']['version'] == 2
     assert r['base']['items'][0]['qty'] == 80 and r['proposal']['lines'][0]['qty'] == 120
-    assert sum(ev['action'] == 'approved' for ev in r['events']) == 1
+    approved = [ev for ev in r['events'] if ev['action'] == 'approved']
+    assert len(approved) == 1
+    assert r['decision']['actor'] == '林知夏'
+    assert r['decision']['actor'] == approved[0]['actor']
 
 
 def test_parallel_orders_conflict_rebase_and_note():
@@ -141,11 +175,11 @@ def test_transaction_rolls_back_if_audit_fails(monkeypatch):
     def bad_log(db, *args, **kwargs):
         db.add(Event(request_id=-99, actor='test', action='approved', detail='FK must fail'))
 
+    before = client.get('/api/requests/1').json()
     monkeypatch.setattr(workflow, 'record', bad_log)
     with pytest.raises(IntegrityError), Session.begin() as db:
         workflow.decide(db, 1, command(), 'test')
-    with Session() as db:
-        assert db.get(Request, 1).state == 'review' and db.get(Order, 'PO-2612-048').version == 1
+    assert client.get('/api/requests/1').json() == before
 
 
 def test_reject_is_terminal_and_order_unchanged():
@@ -222,6 +256,10 @@ def test_fake_model_evidence_duplicate_and_missing_keys():
     )
     result = extract.assess(raw, body, take(1).base, 'PO-2612-048')
     assert not result['lines'] and len(result['warnings']) >= 5
+    assert result['raw'] == raw.model_dump(mode='json')
+    assert any('其他订单号' in w for w in result['warnings'])
+    assert any('XX-000' in w for w in result['warnings'])
+    assert any('PD-116' in w and '多条' in w for w in result['warnings'])
 
 
 def test_remote_adapter_request_and_parse(monkeypatch):
@@ -276,3 +314,106 @@ def test_bad_remote_result_quarantined(monkeypatch):
     monkeypatch.setattr(extract, 'remote', broken)
     worker.process(worker.claim())
     assert take(uid).state == 'manual' and take(uid).decision is None
+
+
+def test_partial_cancel_reaches_manual_review_without_zeroing_the_order():
+    uid = queue(body='请取消折光台灯中的10盏。')
+    assert worker.process(worker.claim())
+    detail = client.get(f'/api/requests/{uid}').json()
+    assert detail['state'] == 'manual' and detail['proposal']['lines'] == []
+    assert detail['order'] == detail['base'] and detail['decision'] is None
+
+
+def test_cancel_limit_requires_verification_before_approval():
+    uid = queue(body='请取消折光台灯。只取消其中10盏。')
+    assert worker.process(worker.claim())
+    detail = client.get(f'/api/requests/{uid}').json()
+    assert detail['state'] == 'manual'
+    assert detail['proposal']['lines'] == [] and detail['proposal']['warnings']
+    assert detail['proposal']['raw']['lines'][0]['qty'] == 0
+    assert detail['order'] == detail['base'] and detail['decision'] is None
+
+    assert next(x for x in detail['order']['items'] if x['sku'] == 'LT-042')['qty'] == 80
+    refused = submit(uid, command(70))
+    assert refused.status_code == 422 and '核实依据' in refused.json()['detail']
+    assert client.get(f'/api/requests/{uid}').json() == detail
+    assert submit(uid, command(70, note='客户确认取消10盏，保留70盏')).status_code == 200
+    done = client.get(f'/api/requests/{uid}').json()
+    assert next(x for x in done['order']['items'] if x['sku'] == 'LT-042')['qty'] == 70
+    assert done['order']['version'] == detail['base']['version'] + 1
+    assert sum(e['action'] == 'approved' for e in done['events']) == 1
+
+
+def test_mixed_evidence_requires_manual_review():
+    uid = queue(body='折光台灯改为120盏。浮岛吊灯暂缓确认。')
+    assert worker.process(worker.claim())
+    detail = client.get(f'/api/requests/{uid}').json()
+    assert detail['state'] == 'manual'
+    assert [(line['sku'], line['qty']) for line in detail['proposal']['lines']] == [
+        ('LT-042', 120)
+    ]
+    assert detail['proposal']['warnings']
+    assert detail['order'] == detail['base']
+    assert detail['decision'] is None
+
+    refused = submit(uid, command(120))
+    assert refused.status_code == 422 and '核实依据' in refused.json()['detail']
+    unchanged = client.get(f'/api/requests/{uid}').json()
+    assert unchanged == detail
+
+    accepted = submit(uid, command(120, note='已电话核实'))
+    assert accepted.status_code == 200
+    done = client.get(f'/api/requests/{uid}').json()
+    assert done['order']['version'] == detail['order']['version'] + 1
+    assert next(x for x in done['order']['items'] if x['sku'] == 'LT-042')['qty'] == 120
+    assert next(x for x in done['order']['items'] if x['sku'] == 'PD-116')['qty'] == 32
+    approvals = [event for event in done['events'] if event['action'] == 'approved']
+    assert len(approvals) == 1
+    assert approvals[0]['payload']['command']['note'] == '已电话核实'
+
+
+def test_clear_evidence_enters_review():
+    uid = queue(body='折光台灯改为100盏。')
+    assert worker.process(worker.claim())
+    detail = client.get(f'/api/requests/{uid}').json()
+    assert detail['state'] == 'review'
+    assert [(line['sku'], line['qty']) for line in detail['proposal']['lines']] == [
+        ('LT-042', 100)
+    ]
+
+
+@pytest.mark.parametrize('body,original', [
+    ('折光台灯改为120盏。实际改为90盏。', 120),
+    ('折光台灯改为120盏。数量不变。', 120),
+    ('请取消折光台灯。不是全部。', 0),
+    ('请取消折光台灯。只退10盏，剩下的照旧。', 0),
+])
+def test_corrected_quantity_requires_confirmation(body, original):
+    uid = queue(body=body)
+    assert worker.process(worker.claim())
+    req = take(uid)
+    assert req.state == 'manual' and req.proposal['warnings']
+    assert req.proposal['lines'] == []
+    assert req.proposal['raw']['lines'][0]['qty'] == original
+    refused = submit(uid, command(90))
+    assert refused.status_code == 422 and '核实依据' in refused.json()['detail']
+    detail = client.get(f'/api/requests/{uid}').json()
+    assert detail['order'] == detail['base'] and detail['decision'] is None
+
+
+def test_delivery_withdrawal_keeps_original_due_on_approval():
+    due = today() + timedelta(days=23)
+    uid = queue(body=f'折光台灯改为120盏。交期改为{due}。取消交期调整。')
+    assert worker.process(worker.claim())
+    req = take(uid)
+    assert req.state == 'manual' and req.proposal['delivery'] is None
+    assert req.proposal['raw']['delivery']['due'] == due.isoformat()
+    assert [x['qty'] for x in req.proposal['lines']] == [120]
+    assert submit(uid, command(120)).status_code == 422
+    data = command(120, note='已核实只改台灯数量，保留原交期')
+    assert submit(uid, data).status_code == 200
+    detail = client.get(f'/api/requests/{uid}').json()
+    assert detail['order']['due'] == req.base['due']
+    assert detail['order']['version'] == req.base['version'] + 1
+    assert next(x for x in detail['order']['items'] if x['sku'] == 'LT-042')['qty'] == 120
+    assert sum(e['action'] == 'approved' for e in detail['events']) == 1
