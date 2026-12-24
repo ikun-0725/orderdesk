@@ -18,7 +18,8 @@ quote 必须是邮件正文中同时包含商品名或 SKU 和目标数量的连
 
 UNCERTAIN = re.compile(
     r'可能|暂不|先不|不要|待定|大概|或者|预计|能否|不确定|再确认|待确认|不一定|估计|暂缓'
-    r'|无须|无需|不\s*需要|不必|不算|暂时不动|不执行|不用|不再|不\s*取消|勿|不能|请问|如果|假如|若|不改了|不调整|先别|暂且|是否|也许|[?？]'
+    r'|不作数|不算数|等(?:待)?(?:我|我们|客户|采购)?确认|确认后再(?:改|调整|执行)'
+    r'|无须|无需|不\s*需要|不必|不算|暂时不动|不执行|不用|不再|不\s*取消|勿|不能|请问|如果|假如|若|不改了|不调整|先别|暂时别|暂且|是否|也许|[?？]'
 )
 TARGET = re.compile(
     r'(?:调整[至为到]|改[成为到]|增至|减至|变更为|调[至为]|确认[为]?|需要|订购'
@@ -27,6 +28,11 @@ TARGET = re.compile(
 DELIVERY_WORD = re.compile(r'交付|交期|交货|送达|到货')
 DATE = re.compile(r'(?<!\d)(20\d\d)[年./-](\d{1,2})[月./-](\d{1,2})(?!\d)')
 QUANTITY_UNCHANGED = re.compile(r'数量\s*(?:保持|维持)?不变|(?:按|照|维持|保留|恢复)\s*原(?:来)?数量')
+COUNT_UNIT = r'[0-9零一二两三四五六七八九十百千万]+\s*(?:盏|件|套|台|个|支|只|把)'
+REVISED_AMOUNT = re.compile(
+    rf'(?:(?:更正|改口)\s*[，,：:]?\s*(?:数量)?(?:为|成|是)?|应(?:该)?是|实际是|(?:^|[，,：:])\s*是|以)\s*[:：]?\s*{COUNT_UNIT}'
+    rf'|{COUNT_UNIT}\s*为准'
+)
 OTHER_ITEMS = re.compile(r'其余|其他|其它|剩下的')
 DELIVERY_CHANGE = r'(?:整单)?(?:交期|交付|交货|到货|送达)(?:日期|时间)?(?:的)?(?:调整|变更|修改|更改)?'
 DELIVERY_WITHDRAWAL = re.compile(
@@ -58,17 +64,30 @@ def quantity_corrections(sentence, items, proposed):
     """更正未点名商品时，先暂停前文可能受影响的数量，不推算新值。"""
     held = set()
     subject = set()
+    earlier = proposed.copy()
+    revision = REVISED_AMOUNT.search(sentence)
     for part in re.split(r'[，,]', sentence):
         keys = {x['sku'] for x in items if mentions(x, part)}
         if keys:
-            subject = keys if any(part.strip() in (x['sku'], x['name']) for x in items) else set()
-            if QUANTITY_UNCHANGED.search(part) or ('不变' in part and not DELIVERY_WORD.search(part)):
+            earlier.update(keys)
+            # “浮岛吊灯写错了，应该是21盏”只更正吊灯；完整指令后的裸数字不能这样归属。
+            label = re.sub(
+                r'^(?:更正|改口)\s*[:：]?\s*|(?:写错|说错|弄错)了?$', '', part.strip()
+            ).strip()
+            subject = keys if any(label in (x['sku'], x['name']) for x in items) else set()
+            if (
+                QUANTITY_UNCHANGED.search(part)
+                or REVISED_AMOUNT.search(part.strip())
+                or ('不变' in part and not DELIVERY_WORD.search(part))
+            ):
                 held.update(keys)
         elif not OTHER_ITEMS.search(part) and (
             QUANTITY_UNCHANGED.search(part)
+            or REVISED_AMOUNT.search(part.strip())
+            or (revision and re.fullmatch(rf'(?:数量[是为])?{COUNT_UNIT}', part.strip()))
             or (not DELIVERY_WORD.search(part) and TARGET.search(part.strip()))
         ):
-            held.update(subject or proposed)
+            held.update(subject or earlier)
             subject = set()
     return held
 
@@ -110,7 +129,14 @@ def context_limits(body, items):
             unchanged_date = True
         if delivery and DELIVERY_WITHDRAWAL.search(sentence):
             pause_date = True
-        if UNCERTAIN.search(sentence):
+        if UNCERTAIN.search(sentence) or (
+            re.search('写错|说错|弄错|更正|改口', sentence)
+            and not (
+                REVISED_AMOUNT.search(sentence)
+                or TARGET.search(sentence)
+                or DATE.search(sentence)
+            )
+        ):
             blocked.update(keys)
             pause_date |= delivery
             if not keys and not delivery:
