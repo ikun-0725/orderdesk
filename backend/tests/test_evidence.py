@@ -514,3 +514,11 @@ def test_unchanged_date_does_not_block_other_sku(unchanged_first):
     result = assess(offline(body, BASE['items']), body, BASE, 'PO-2612-048')
     assert not result['delivery'] and result['warnings']
     assert [x['qty'] for x in result['lines']] == [120]
+
+
+@pytest.mark.parametrize('qty,flag', [(159, False), (160, True), (161, True)])
+def test_threshold_keeps_quantity_visible(qty, flag):
+    body = f'折光台灯改为{qty}盏。'
+    result = assess(offline(body, BASE['items']), body, BASE, 'PO-2612-048')
+    assert result['lines'][0]['qty'] == qty
+    assert any('两倍' in w and 'LT-042' in w for w in result['warnings']) is flag
