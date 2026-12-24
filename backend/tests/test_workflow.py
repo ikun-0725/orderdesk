@@ -417,3 +417,37 @@ def test_delivery_withdrawal_keeps_original_due_on_approval():
     assert detail['order']['version'] == req.base['version'] + 1
     assert next(x for x in detail['order']['items'] if x['sku'] == 'LT-042')['qty'] == 120
     assert sum(e['action'] == 'approved' for e in detail['events']) == 1
+
+
+@pytest.mark.parametrize('qty', [159, 0])
+def test_ordinary_change_and_single_cancellation_need_no_note(qty):
+    assert submit(1, command(qty)).status_code == 200
+    assert take(1).decision['after']['items'][0]['qty'] == qty
+
+
+@pytest.mark.parametrize('qty,note', [(160, ''), (161, '  '), (600, '')])
+def test_review_uses_final_quantity_and_keeps_one_audit_entry(qty, note):
+    before = client.get('/api/requests/1').json()
+    assert before['state'] == 'review'
+    rejected = submit(1, command(qty, note=note))
+    assert rejected.status_code == 422 and '核实依据' in rejected.json()['detail']
+    assert client.get('/api/requests/1').json() == before
+    data = command(qty, note='客户书面确认')
+    assert submit(1, data).json()['replayed'] is False
+    assert submit(1, data).json()['replayed'] is True
+    detail = client.get('/api/requests/1').json()
+    assert detail['order']['version'] == 2
+    assert detail['order']['items'][0]['qty'] == qty
+    events = [e for e in detail['events'] if e['action'] == 'approved']
+    assert len(events) == 1
+    assert events[0]['payload']['command']['note'] == '客户书面确认'
+
+
+def test_any_line_can_require_reason_and_stale_approval_still_conflicts():
+    uid = queue()
+    worker.process(worker.claim())
+    data = command()
+    data.quantities['PD-116'] = 64
+    assert submit(1, data).status_code == 422
+    assert submit(uid, command(95)).status_code == 200
+    assert submit(1, data).status_code == 409
