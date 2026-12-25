@@ -62,7 +62,10 @@ const valid = computed(() =>
 const original = total(base.items)
 const after = computed(() => base.items.reduce((n, x) => n + x.price * form.quantities[x.sku], 0))
 const delta = computed(() => after.value - original)
-const more = computed(() => base.items.some((x) => form.quantities[x.sku] > 2 * x.qty))
+const largeChanges = computed(() =>
+  base.items.filter((x) => x.qty > 0 && form.quantities[x.sku] >= 2 * x.qty),
+)
+const reasonRequired = computed(() => manual || largeChanges.value.length > 0)
 const diff = computed(() => JSON.stringify(initial) !== JSON.stringify(form))
 const corrections = computed(() => {
   const rows = base.items
@@ -81,7 +84,7 @@ const quoteFor = (key) =>
   key === 'date' ? r.proposal?.delivery : r.proposal?.lines?.find((l) => l.sku === key)
 const validation = computed(() => {
   if (!valid.value) return '数量需为 0 到 99999 的整数'
-  if (!after.value) return '不能取消整单，请保留至少一项商品'
+  if (!Object.values(form.quantities).some((qty) => qty > 0)) return '不能取消整单，请保留至少一项商品'
   if (!form.due || form.due < desk.me.today) return '交期不能早于今天'
   if (!count.value) return '暂无变更，请编辑数量或交期'
   return ''
@@ -125,6 +128,7 @@ function hide() {
 async function submit() {
   if (busy.value) return
   const action = modal.value
+  if (action === 'approve' && (!ack.value || (reasonRequired.value && !note.value.trim()))) return
   const decide = ['approve', 'reject'].includes(action)
   const body = { action, version: base.version, attempt: r.attempt, note: note.value.trim() }
   if (action === 'approve') Object.assign(body, form, { acknowledge: ack.value })
@@ -365,7 +369,9 @@ function refreshAfterConflict() {
           <p v-if="corrections.length" class="muted">
             有 {{ corrections.length }} 项人工调整，请核对最终值。
           </p>
-          <p v-if="more" class="error">有商品超过原数量的两倍，请特别核对。</p>
+          <p v-for="x in largeChanges" :key="x.sku" class="error" role="status">
+            {{ x.name }}从 {{ x.qty }} 调至 {{ form.quantities[x.sku] }}，达到原数量的两倍或以上，请填写核实依据。
+          </p>
           <div class="confirm-lines">
             <div class="split" v-for="x in changes" :key="x.sku">
               <span>{{ x.name }}</span
@@ -379,10 +385,10 @@ function refreshAfterConflict() {
             </div>
           </div>
           <label
-            >{{ manual ? '核实依据（必填）' : '审核备注（选填）'
+            >{{ reasonRequired ? '核实依据（必填）' : '审核备注（选填）'
             }}<textarea
               rows="3"
-              :required="manual"
+              :required="reasonRequired"
               v-model="note"
               maxlength="500"
               placeholder="说明数量、交期的确认依据"
@@ -428,7 +434,7 @@ function refreshAfterConflict() {
           :class="modal === 'reject' ? 'danger' : 'primary'"
           :disabled="
             busy ||
-            (modal === 'approve' && (!ack || (manual && !note.trim()))) ||
+            (modal === 'approve' && (!ack || (reasonRequired && !note.trim()))) ||
             (modal === 'reject' && !note.trim())
           "
         >
