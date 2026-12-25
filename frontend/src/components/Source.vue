@@ -15,25 +15,38 @@ const labels = {
   retry: '重新提取',
   rebase: '更新基准',
 }
-const pieces = computed(() => {
-  const { body, proposal: p } = props.req
-  const refs = [...(p?.lines || []), ...(p?.delivery ? [{ ...p.delivery, sku: 'date' }] : [])]
-  const points = refs
-    .map((x) => ({ ...x, pos: body.indexOf(x.quote) }))
-    .filter((x) => x.pos >= 0)
-    .sort((a, b) => a.pos - b.pos)
-  const out = []
-  let cursor = 0
-  for (const r of points) {
-    if (r.pos < cursor) continue
-    if (r.pos > cursor) out.push({ text: body.slice(cursor, r.pos) })
-    out.push({ text: r.quote, key: r.sku })
-    cursor = r.pos + r.quote.length
-  }
-  out.push({ text: body.slice(cursor) })
-  return out
+const citations = computed(() => {
+  const { body, proposal } = props.req
+  const refs = [...(proposal?.lines || [])]
+  if (proposal?.delivery) refs.push({ ...proposal.delivery, sku: 'date' })
+  return refs.flatMap(({ sku, quote }) => {
+    const start = quote ? body.indexOf(quote) : -1
+    return start < 0 ? [] : [{ key: sku, start, end: start + quote.length }]
+  })
 })
-const quoteCount = computed(() => pieces.value.filter((piece) => piece.key).length)
+const pieces = computed(() => {
+  const { body } = props.req
+  // 在引文起止位置切开，重叠的文字只渲染一次，保留对应的所有字段。
+  const cuts = new Set([0, body.length])
+  for (const { start, end } of citations.value) {
+    cuts.add(start)
+    cuts.add(end)
+  }
+  const points = [...cuts].sort((a, b) => a - b)
+  return points.slice(1).map((end, i) => {
+    const start = points[i]
+    const keys = citations.value.filter((r) => r.start <= start && r.end >= end).map((r) => r.key)
+    return { text: body.slice(start, end), keys }
+  })
+})
+const quoteCount = computed(() => new Set(citations.value.map((r) => r.start + ':' + r.end)).size)
+function nextKey(keys) {
+  return keys[(keys.indexOf(props.focus) + 1) % keys.length]
+}
+function targetLabel(keys) {
+  const key = nextKey(keys)
+  return '定位到' + (key === 'date' ? '交付日期' : key) + (keys.length > 1 ? '，再次点击切换字段' : '')
+}
 </script>
 <template>
   <section class="source">
@@ -57,18 +70,19 @@ const quoteCount = computed(() => pieces.value.filter((piece) => piece.key).leng
       <article class="body-copy">
         <template v-for="(piece, i) in pieces" :key="i"
           ><button
-            v-if="piece.key"
+            v-if="piece.keys.length"
             class="quote"
-            :class="{ highlight: focus === piece.key }"
-            :data-quote="piece.key"
-            @click="emit('focus', piece.key, true)"
+            :class="{ highlight: piece.keys.includes(focus) }"
+            :data-quote="piece.keys.join(' ')"
+            :title="targetLabel(piece.keys)"
+            @click="emit('focus', nextKey(piece.keys), true)"
           >
             {{ piece.text }}</button
           ><template v-else>{{ piece.text }}</template></template
         >
       </article>
       <div class="origin">
-        <span v-if="quoteCount"><i></i>原文引用 {{ quoteCount }} 处</span>
+        <span v-if="quoteCount"><i></i>原文引用 {{ quoteCount }} 处<template v-if="citations.length > quoteCount"> · 对应 {{ citations.length }} 项</template></span>
         <small>{{ req.proposal?.engine || (['queued', 'running'].includes(req.state) ? '等待提取结果' : '未采用自动建议') }}</small>
       </div>
     </div>
