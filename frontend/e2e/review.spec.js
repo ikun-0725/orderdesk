@@ -314,3 +314,44 @@ test('整单取消按数量判断，保留一件零单价商品仍可审核', as
   expect(after.order).toEqual(before.order)
   expect(after.decision).toBeNull()
 })
+
+test('数量和交期共用原文时支持双向定位，正文只显示一次', async ({ page, request }) => {
+  const due = new Date(Date.now() + 45 * 86400000).toISOString().slice(0, 10)
+  const body = '折光台灯改为120盏，交期改为' + due + '。'
+  const id = await createMail(request, 'PO-2612-048', body)
+  await page.goto('/inbox/' + id)
+  await expect(badge(page)).toHaveText('待审核')
+  await expect(page.locator('.body-copy')).toHaveText(body)
+  await expect(page.locator('.origin')).toContainText('原文引用 1 处 · 对应 2 项')
+  const quote = page.locator('[data-quote~="LT-042"][data-quote~="date"]')
+  const dateRow = page.locator('[data-row="date"]')
+  await btn(page, '处理记录').click()
+  await dateRow.locator('button').click()
+  await expect(quote).toHaveClass(/highlight/)
+  await quote.click()
+  await expect(page.locator('[data-row="LT-042"]')).toHaveClass(/focused/)
+  await quote.click()
+  await expect(dateRow).toHaveClass(/focused/)
+  await btn(page, '120').click()
+  await expect(quote).toHaveClass(/highlight/)
+})
+
+test('部分重叠的引文只高亮所选字段的范围', async ({ page }) => {
+  const first = '折光台灯改为120盏'
+  const last = '交期改为2028-02-25'
+  await page.route('**/api/requests/1', async (route) => {
+    const response = await route.fetch()
+    const detail = await response.json()
+    detail.body = first + '，' + last + '。'
+    detail.proposal.lines = [{ sku: 'LT-042', qty: 120, quote: first + '，交期' }]
+    detail.proposal.delivery = { due: '2028-02-25', quote: last }
+    await route.fulfill({ response, json: detail })
+  })
+  await page.goto('/inbox/1')
+  const highlighted = page.locator('.body-copy .highlight')
+  await expect(page.locator('.body-copy')).toHaveText(first + '，' + last + '。')
+  await page.locator('[data-row="date"] button').click()
+  await expect(highlighted).toHaveText(['交期', '改为2028-02-25'])
+  await btn(page, '120').click()
+  await expect(highlighted).toHaveText([first + '，', '交期'])
+})
