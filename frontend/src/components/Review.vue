@@ -104,9 +104,9 @@ async function locate(key, row) {
   timeline.value = false
   if (row) onlyChanges.value = false
   await nextTick()
-  const selector = row ? 'data-row' : 'data-quote'
+  const selector = row ? 'data-row' : 'data-quote~='
   document
-    .querySelector(`[${selector}="${CSS.escape(key)}"]`)
+    .querySelector(`[${selector}"${CSS.escape(key)}"]`)
     ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
 }
 const titles = {
