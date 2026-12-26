@@ -514,3 +514,80 @@ def test_unchanged_date_does_not_block_other_sku(unchanged_first):
     result = assess(offline(body, BASE['items']), body, BASE, 'PO-2612-048')
     assert not result['delivery'] and result['warnings']
     assert [x['qty'] for x in result['lines']] == [120]
+
+
+@pytest.mark.parametrize('qty,flag', [(159, False), (160, True), (161, True)])
+def test_threshold_keeps_quantity_visible(qty, flag):
+    body = f'折光台灯改为{qty}盏。'
+    result = assess(offline(body, BASE['items']), body, BASE, 'PO-2612-048')
+    assert result['lines'][0]['qty'] == qty
+    assert any('两倍' in w and 'LT-042' in w for w in result['warnings']) is flag
+
+
+@pytest.mark.parametrize('suffix', ['浮岛吊灯写错了，应该是21盏。', '更正：浮岛吊灯，应该是21盏。'])
+def test_named_correction_across_comma_only_holds_its_product(suffix):
+    due = today() + timedelta(days=8)
+    first = f'折光台灯改为120盏。浮岛吊灯改为24盏。交期改为{due}。'
+    for text in (first, first + suffix):
+        raw = offline(text, BASE['items'])
+        result = assess(raw, first + suffix, BASE, 'PO-2612-048')
+        assert [(x['sku'], x['qty']) for x in result['lines']] == [('LT-042', 120)]
+        assert result['delivery']['due'] == due.isoformat() and result['warnings']
+        assert result['raw'] == raw.model_dump(mode='json')
+
+
+@pytest.mark.parametrize('suffix', ['改口，90盏。', '更正，数量是九十盏。', '更正，应该是90盏。'])
+def test_unassigned_correction_does_not_discard_delivery(suffix):
+    due = today() + timedelta(days=9)
+    first = f'折光台灯改为120盏。交期改为{due}。'
+    raw = offline(first, BASE['items'])
+    result = assess(raw, first + suffix, BASE, 'PO-2612-048')
+    assert result['lines'] == [] and result['warnings']
+    assert result['delivery']['due'] == due.isoformat()
+
+
+def test_unnamed_hold_applies_to_all_fields():
+    body = f'折光台灯改为120盏。交期改为{today() + timedelta(days=9)}。暂时别改。'
+    result = assess(offline(body, BASE['items']), body, BASE, 'PO-2612-048')
+    assert not result['lines'] and not result['delivery'] and result['warnings']
+
+
+@pytest.mark.parametrize('wording', ['数量是', '数量为'])
+def test_standalone_quantity_is_not_a_correction(wording):
+    body = f'折光台灯{wording}120盏。'
+    result = assess(offline(body, BASE['items']), body, BASE, 'PO-2612-048')
+    assert [x['qty'] for x in result['lines']] == [120] and not result['warnings']
+
+
+@pytest.mark.parametrize(
+    'suffix', ['刚才那句不作数。', '等我确认后再改。', '先等我确认。', '刚才写错了。']
+)
+def test_late_hold_also_blocks_a_candidate_quoting_only_the_first_sentence(suffix):
+    due = today() + timedelta(days=4)
+    body = f'折光台灯改为120盏，交期改为{due}。{suffix}'
+    for raw in (offline(body, BASE['items']), candidate(body, 120)):
+        result = assess(raw, body, BASE, 'PO-2612-048')
+        assert not result['lines'] and not result['delivery'] and result['warnings']
+        assert result['raw'] == raw.model_dump(mode='json')
+
+
+@pytest.mark.parametrize('suffix', ['，更正，是90盏。', '，以 90 盏为准。', '。更正：是90盏。'])
+def test_correction_cannot_be_hidden_by_a_short_quote(suffix):
+    body = '折光台灯改为120盏' + suffix
+    for raw in (offline(body, BASE['items']), candidate('折光台灯改为120盏', 120)):
+        result = assess(raw, body, BASE, 'PO-2612-048')
+        assert result['lines'] == [] and result['warnings']
+
+
+def test_named_correction_keeps_the_other_product():
+    body = '折光台灯改为120盏。浮岛吊灯改为24盏。折光台灯以90盏为准。'
+    result = assess(offline(body, BASE['items']), body, BASE, 'PO-2612-048')
+    assert [(x['sku'], x['qty']) for x in result['lines']] == [('PD-116', 24)]
+    assert result['warnings']
+
+
+def test_full_cancellation_is_still_supported():
+    body = '请取消折光台灯。'
+    result = assess(offline(body, BASE['items']), body, BASE, 'PO-2612-048')
+    assert [(x['sku'], x['qty']) for x in result['lines']] == [('LT-042', 0)]
+    assert not result['warnings']

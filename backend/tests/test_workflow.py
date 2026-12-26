@@ -417,3 +417,141 @@ def test_delivery_withdrawal_keeps_original_due_on_approval():
     assert detail['order']['version'] == req.base['version'] + 1
     assert next(x for x in detail['order']['items'] if x['sku'] == 'LT-042')['qty'] == 120
     assert sum(e['action'] == 'approved' for e in detail['events']) == 1
+
+
+@pytest.mark.parametrize('qty', [159, 0])
+def test_ordinary_change_and_single_cancellation_need_no_note(qty):
+    assert submit(1, command(qty)).status_code == 200
+    assert take(1).decision['after']['items'][0]['qty'] == qty
+
+
+@pytest.mark.parametrize('qty,note', [(160, ''), (161, '  '), (600, '')])
+def test_review_uses_final_quantity_and_keeps_one_audit_entry(qty, note):
+    before = client.get('/api/requests/1').json()
+    assert before['state'] == 'review'
+    rejected = submit(1, command(qty, note=note))
+    assert rejected.status_code == 422 and '核实依据' in rejected.json()['detail']
+    assert client.get('/api/requests/1').json() == before
+    data = command(qty, note='客户书面确认')
+    assert submit(1, data).json()['replayed'] is False
+    assert submit(1, data).json()['replayed'] is True
+    detail = client.get('/api/requests/1').json()
+    assert detail['order']['version'] == 2
+    assert detail['order']['items'][0]['qty'] == qty
+    events = [e for e in detail['events'] if e['action'] == 'approved']
+    assert len(events) == 1
+    assert events[0]['payload']['command']['note'] == '客户书面确认'
+
+
+def test_any_line_can_require_reason_and_stale_approval_still_conflicts():
+    uid = queue()
+    worker.process(worker.claim())
+    data = command()
+    data.quantities['PD-116'] = 64
+    assert submit(1, data).status_code == 422
+    assert submit(uid, command(95)).status_code == 200
+    assert submit(1, data).status_code == 409
+
+
+def test_final_actor_is_part_of_replay_identity():
+    data = command()
+    with Session.begin() as db:
+        workflow.decide(db, 1, data, '审核员甲')
+    assert submit(1, data).status_code == 409
+    assert take(1).decision['actor'] == '审核员甲'
+
+
+def test_manual_review_remains_required_after_lowering_quantity():
+    uid = queue(body='折光台灯改为160盏。')
+    worker.process(worker.claim())
+    assert take(uid).state == 'manual'
+    assert submit(uid, command(90)).status_code == 422
+    assert submit(uid, command(90, note='重新确认')).status_code == 200
+
+
+def test_rebase_rechecks_threshold_using_new_order_and_cannot_restore_cancelled_line():
+    uid = queue(body='折光台灯改为150盏。')
+    assert worker.process(worker.claim())
+    assert take(uid).state == 'review'
+    first = command(75)
+    first.quantities['WL-008'] = 0
+    assert submit(1, first).status_code == 200
+    assert submit(uid, command(150)).status_code == 409
+    result = client.post(f'/api/requests/{uid}/rebase', json={'version': 1, 'current': 2})
+    assert result.status_code == 200
+    updated = take(uid)
+    assert updated.base['version'] == 2 and updated.state == 'manual'
+    assert any('两倍' in w for w in updated.proposal['warnings'])
+    data = command(150, version=2, note='已核实')
+    blocked = submit(uid, data)
+    assert blocked.status_code == 422 and '不能恢复' in blocked.json()['detail']
+    data.quantities['WL-008'] = 0
+    assert submit(uid, data).status_code == 200
+    assert take(uid).decision['after']['version'] == 3
+
+
+def test_retry_and_rebase_do_not_restore_an_unsafe_zero():
+    uid = queue(body='请取消折光台灯。只取消其中10盏。')
+    assert worker.process(worker.claim())
+    assert client.post(f'/api/requests/{uid}/retry').status_code == 200
+    assert worker.process(worker.claim())
+    second = take(uid)
+    assert second.attempt == 2 and second.state == 'manual'
+    assert second.proposal['lines'] == []
+    assert submit(1, command(75)).status_code == 200
+    assert submit(uid, command(70, attempt=2, note='原基准')).status_code == 409
+
+    response = client.post(f'/api/requests/{uid}/rebase', json={'version': 1, 'current': 2})
+    assert response.status_code == 200
+    detail = client.get(f'/api/requests/{uid}').json()
+    assert detail['state'] == 'manual' and detail['decision'] is None
+    assert detail['base'] == detail['order'] and detail['order']['version'] == 2
+    assert detail['proposal']['lines'] == [] and detail['proposal']['warnings']
+    assert detail['proposal']['raw'] == second.proposal['raw']
+    assert sum(e['action'] == 'rebase' for e in detail['events']) == 1
+
+
+def test_corrected_quantity_stays_blocked_after_retry_and_rebase():
+    uid = queue(body='折光台灯改为120盏。实际改为90盏。')
+    assert worker.process(worker.claim())
+    assert client.post(f'/api/requests/{uid}/retry').status_code == 200
+    assert worker.process(worker.claim())
+    retried = take(uid)
+    assert retried.attempt == 2 and retried.proposal['lines'] == []
+    assert submit(1, command(75)).status_code == 200
+    response = client.post(f'/api/requests/{uid}/rebase', json={'version': 1, 'current': 2})
+    assert response.status_code == 200
+    detail = client.get(f'/api/requests/{uid}').json()
+    assert detail['base'] == detail['order'] and detail['order']['version'] == 2
+    assert detail['state'] == 'manual' and detail['decision'] is None
+    assert detail['proposal']['lines'] == [] and detail['proposal']['warnings']
+    assert detail['proposal']['raw'] == retried.proposal['raw']
+
+
+def test_withdrawn_delivery_stays_blocked_after_retry_and_rebase():
+    withdrawn = today() + timedelta(days=23)
+    new_due = today() + timedelta(days=18)
+    uid = queue(body=f'折光台灯改为120盏。交期改为{withdrawn}。取消交期调整。')
+    assert worker.process(worker.claim())
+    assert client.post(f'/api/requests/{uid}/retry').status_code == 200
+    assert worker.process(worker.claim())
+    second = take(uid)
+    assert second.state == 'manual' and second.attempt == 2
+    assert second.proposal['delivery'] is None
+    assert second.proposal['raw']['delivery']['due'] == withdrawn.isoformat()
+    assert [x['qty'] for x in second.proposal['lines']] == [120]
+
+    assert submit(1, command(75, due=new_due)).status_code == 200
+    stale = command(120, attempt=2, note='仍在旧基准')
+    assert submit(uid, stale).status_code == 409
+    response = client.post(f'/api/requests/{uid}/rebase', json={'version': 1, 'current': 2})
+    assert response.status_code == 200
+    detail = client.get(f'/api/requests/{uid}').json()
+    assert detail['base'] == detail['order'] and detail['base']['version'] == 2
+    assert detail['base']['due'] == new_due.isoformat()
+    assert detail['state'] == 'manual' and detail['decision'] is None
+    proposal = detail['proposal']
+    assert proposal['delivery'] is None and proposal['warnings']
+    assert proposal['raw'] == second.proposal['raw']
+    assert [(x['sku'], x['qty']) for x in proposal['lines']] == [('LT-042', 120)]
+    assert sum(e['action'] == 'rebase' for e in detail['events']) == 1

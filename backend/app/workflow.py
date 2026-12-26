@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from .db import Order, Request, now, record, today
 from .extract import assess
+from .rules import needs_reason
 from .schemas import Extraction, Intake, Review
 
 PENDING = ('review', 'manual')
@@ -120,6 +121,11 @@ def decide(db, uid, data: Review, actor):
         raise HTTPException(422, '不能取消整单，请保留至少一项商品')
     if any(x['qty'] == 0 and data.quantities[x['sku']] for x in order.items):
         raise HTTPException(422, '已取消的商品不能恢复')
+    # 以锁定后的订单和审核员最终提交值为准，不能依赖提取时的警告。
+    if not data.note and any(
+        needs_reason(x['qty'], data.quantities[x['sku']]) for x in order.items
+    ):
+        raise HTTPException(422, '数量达到原数量的两倍，请填写核实依据')
     changed = [dict(x, qty=data.quantities[x['sku']]) for x in order.items]
     if changed == order.items and data.due == order.due:
         raise HTTPException(422, '订单内容没有变化')
