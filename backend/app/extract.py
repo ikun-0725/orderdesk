@@ -41,7 +41,7 @@ DELIVERY_WITHDRAWAL = re.compile(
 )
 CANCEL_LIMIT = re.compile(
     r'(?:不是|并非|并不是|并不需要)\s*(?:全部|整行|全数)|'
-    r'(?:其中|(?:只|仅)限(?:于)?|(?:只|仅)减去?|(?:只|仅)?退回?|取消|保留|剩余)\s*'
+    r'(?:其中|(?:只|仅)限(?:于)?|(?:只|仅)减(?:去|掉|少)?|(?:只|仅)?退回?|取消|保?留|剩余)\s*'
     r'(?:其中\s*)?(?:[0-9零一二两三四五六七八九十百千万]+\s*(?:盏|件|套|台|个|支|只|把)|一?部分|一?半)'
 )
 
@@ -187,8 +187,10 @@ def quantity_clauses(sentence, items):
         if len(named) != 1 or named[0]['sku'] in seen:
             return [sentence]
         item = named[0]
-        product = item['name'] if part.startswith(item['name']) else item['sku']
-        if not part.startswith(product) or not TARGET.fullmatch(part[len(product):].strip()):
+        # 仅在校验时跳过礼貌前缀，原引文不裁剪。
+        clause = re.sub(r'^(?:请|麻烦)?\s*(?:把|将)?\s*', '', part)
+        product = item['name'] if clause.startswith(item['name']) else item['sku']
+        if not clause.startswith(product) or not TARGET.fullmatch(clause[len(product):].strip()):
             return [sentence]
         seen.add(item['sku'])
     return parts
