@@ -20,4 +20,4 @@ services:
       DATABASE_URL: postgresql+psycopg://postgres:ephemeral@testdb/orderdesk_test
       DEMO_MODE: "true"
       MODEL_MODE: offline
-    command: ["sh","-ec","alembic upgrade head && alembic check && python -m pytest -q -p no:cacheprovider"]
+    command: ["sh","-ec","alembic upgrade head && alembic check && python -m pytest -q -p no:cacheprovider && python -m app.evaluate --check"]
