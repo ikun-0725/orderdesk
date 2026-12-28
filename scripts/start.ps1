@@ -6,7 +6,7 @@ try {
     $endpoint = (docker compose port web 80).Trim()
     $url = "http://$endpoint"
     $ready = Invoke-RestMethod -Uri "$url/api/health" -TimeoutSec 10
-    if (-not $ready.ok) { throw 'API health check failed.' }
+    if (-not $ready.ok) { throw '接口健康检查失败，请查看 api 日志。' }
     Write-Output "折页工作台  $url"
     Write-Output "接口文档    $url/api/docs"
 } finally {

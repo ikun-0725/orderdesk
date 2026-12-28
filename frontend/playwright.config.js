@@ -9,7 +9,7 @@ export default defineConfig({
   expect: { timeout: 8000 },
   use: {
     baseURL: 'http://127.0.0.1:18310',
-    channel: 'chrome',
+    channel: process.env.GITHUB_ACTIONS === 'true' ? undefined : 'chrome',
     viewport: { width: 1280, height: 740 },
     screenshot: 'only-on-failure',
     trace: 'retain-on-failure',

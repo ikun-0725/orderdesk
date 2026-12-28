@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   backend:
     runs-on: ubuntu-latest
@@ -12,7 +15,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Run migrations and backend tests
+      - name: Run migrations, backend tests and offline replay
         run: |
           docker compose -p orderdesk-ci -f compose.test.yaml up --build --abort-on-container-exit --exit-code-from tests
 
@@ -41,3 +44,18 @@ jobs:
 
       - name: Build frontend
         run: npm run build
+
+      - name: 安装浏览器依赖
+        run: npx playwright install --with-deps chromium
+
+      - name: 启动隔离网页
+        working-directory: .
+        run: docker compose -p orderdesk-ci-e2e -f compose.yaml -f compose.e2e.yaml up -d --build --wait --wait-timeout 120
+
+      - name: 验证审核流程
+        run: npm run test:e2e
+
+      - name: 结束本次测试栈
+        if: always()
+        working-directory: .
+        run: docker compose -p orderdesk-ci-e2e -f compose.yaml -f compose.e2e.yaml down
