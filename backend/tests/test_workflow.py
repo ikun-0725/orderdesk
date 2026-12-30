@@ -453,6 +453,21 @@ def test_any_line_can_require_reason_and_stale_approval_still_conflicts():
     assert submit(1, data).status_code == 409
 
 
+def test_order_pages_keep_legacy_shape_and_allow_literal_search():
+    orders = client.get('/api/orders').json()
+    pages = [client.get(f'/api/orders?page={i}&page_size=3') for i in range(1, 5)]
+    assert [len(p.json()) for p in pages] == [3, 3, 2, 0]
+    assert all(p.headers['X-Total-Count'] == str(len(orders)) for p in pages)
+    assert [row for p in pages for row in p.json()] == orders
+    for term in (' po-2612-048 ', '栖木'):
+        result = client.get('/api/orders', params={'q': term, 'page': 1})
+        assert result.json() == orders[:1] and result.headers['X-Total-Count'] == '1'
+    for term in ('%', '_'):
+        assert client.get('/api/orders', params={'q': term, 'page': 1}).json() == []
+    for query in ('page=0', 'page_size=51', 'page_size=0', 'q=' + '字' * 101):
+        assert client.get('/api/orders?' + query).status_code == 422
+
+
 def test_final_actor_is_part_of_replay_identity():
     data = command()
     with Session.begin() as db:

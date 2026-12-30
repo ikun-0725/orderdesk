@@ -88,14 +88,10 @@ function search() {
 async function refresh() {
   if (!desk.leave()) return
   desk.dirty = false
-  await Promise.all([loadList(), open(route.params.id), desk.reloadOrders().catch(() => {})])
+  await Promise.all([loadList(), open(route.params.id)])
 }
 async function processed() {
-  await Promise.all([
-    open(route.params.id),
-    desk.refresh(),
-    desk.reloadOrders().catch(() => desk.notify('订单列表暂时无法刷新')),
-  ])
+  await Promise.all([open(route.params.id), desk.refresh()])
   if (!desk.list.length && desk.page > 1) {
     desk.page--
     await desk.refresh()

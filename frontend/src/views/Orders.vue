@@ -1,19 +1,16 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { Search, ArrowLeft, ChevronRight, History } from 'lucide-vue-next'
-import { api, useDesk, errorText, day, time, total, money, states } from '../store'
+import { api, errorText, day, time, total, money, states } from '../store'
 import Lamp from '../components/Lamp.vue'
-const route = useRoute(),
-  desk = useDesk(),
-  filter = ref(''),
-  ledger = ref(),
-  failure = ref('')
-const visible = computed(() =>
-  desk.orders.filter((o) =>
-    `${o.code} ${o.customer}`.toLowerCase().includes(filter.value.toLowerCase()),
-  ),
-)
+import { useOrders } from '../useOrders'
+import OrderPages from '../components/OrderPages.vue'
+
+const route = useRoute()
+const ledger = ref()
+const failure = ref('')
+const { query, rows, error, pending, count, page, size, retry } = useOrders(() => !route.params.code)
 let seq = 0
 async function load(code) {
   const n = ++seq
@@ -23,7 +20,7 @@ async function load(code) {
     if (code) {
       const { data } = await api.get('/orders/' + encodeURIComponent(code))
       if (seq === n) ledger.value = data
-    } else await desk.reloadOrders()
+    }
   } catch (e) {
     if (seq === n) failure.value = errorText(e)
   }
@@ -43,10 +40,12 @@ watch(() => route.params.code, load, { immediate: true })
         <div class="split ledger-title">
           <h1>订单台账</h1>
           <div class="search">
-            <Search /><input type="search" v-model="filter" placeholder="搜索订单号或客户" />
+            <Search /><input type="search" v-model="query" maxlength="100" placeholder="搜索订单号或客户" />
           </div>
         </div>
-        <div class="table-wrap">
+        <div v-if="error" class="empty" role="alert">{{ error }}<button @click="retry">重试</button></div>
+        <div v-else-if="pending" class="empty">查询中…</div>
+        <div v-else class="table-wrap">
           <table>
             <thead>
               <tr>
@@ -59,7 +58,7 @@ watch(() => route.params.code, load, { immediate: true })
               </tr>
             </thead>
             <tbody>
-              <tr v-for="o in visible" :key="o.code" @click="$router.push('/orders/' + o.code)">
+              <tr v-for="o in rows" :key="o.code" @click="$router.push('/orders/' + o.code)">
                 <td>
                   <RouterLink class="mono" :to="'/orders/' + o.code">{{ o.code }}</RouterLink>
                 </td>
@@ -71,8 +70,9 @@ watch(() => route.params.code, load, { immediate: true })
               </tr>
             </tbody>
           </table>
-          <div v-if="!visible.length" class="empty">没有符合条件的订单</div>
+          <div v-if="!rows.length" class="empty">没有符合条件的订单</div>
         </div>
+        <OrderPages v-if="!error" v-model="page" :count="count" :size="size" :busy="pending" />
       </template>
       <template v-else-if="ledger">
         <div class="ledger-title">

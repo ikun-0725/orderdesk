@@ -75,7 +75,6 @@ async function created(id, duplicate) {
       <button
         class="primary add"
         v-if="desk.canEdit"
-        :disabled="!desk.orders.length"
         @click="desk.modal = 'add'"
       >
         <Plus />录入来信
