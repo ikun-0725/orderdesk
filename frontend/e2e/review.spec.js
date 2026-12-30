@@ -355,3 +355,70 @@ test('部分重叠的引文只高亮所选字段的范围', async ({ page }) => 
   await btn(page, '120').click()
   await expect(highlighted).toHaveText([first + '，', '交期'])
 })
+
+test('台账及录入按页查询，搜索后不自动换单', async ({ page }) => {
+  const calls = []
+  page.on('request', (r) => {
+    const url = new URL(r.url())
+    if (url.pathname === '/api/orders') calls.push(url.searchParams)
+  })
+  await page.goto('/inbox/1')
+  await expect(badge(page)).toBeVisible()
+  expect(calls).toHaveLength(0)
+  await page.getByRole('link', { name: '订单台账' }).click()
+  const query = page.getByPlaceholder('搜索订单号或客户')
+  await expect(page.locator('tbody tr')).toHaveCount(8)
+  await query.fill('南桥')
+  await expect(page.locator('tbody tr')).toHaveCount(1)
+  await expect(page.locator('tbody')).toContainText('PO-2612-043')
+  await page.getByRole('link', { name: 'PO-2612-043' }).click()
+  await btn(page, '录入来信').click()
+  await expect(page.getByLabel('关联订单')).toHaveValue('PO-2612-043')
+  await page.getByLabel('查找订单').fill('栖木')
+  await expect(page.getByLabel('关联订单')).toContainText('PO-2612-048')
+  await expect(page.getByLabel('关联订单')).toHaveValue('')
+  await expect(btn(page, '提交提取')).toBeDisabled()
+  expect(calls.every((p) => p.get('page') === '1' && p.get('page_size') === '20')).toBeTruthy()
+  expect(calls.at(-1).get('q')).toBe('栖木')
+})
+
+test('翻到订单末页后搜索回到第一页，录入翻页需明确选单', async ({ page }) => {
+  await page.route('**/api/orders?*', async (route) => {
+    const url = new URL(route.request().url())
+    const response = await route.fetch()
+    if (url.searchParams.get('q')) return route.fulfill({ response })
+    const rows = await response.json()
+    const data = url.searchParams.get('page') === '2'
+      ? [{ code: 'PO-LAST', customer: '末页客户', version: 1, items: [] }]
+      : rows
+    await route.fulfill({ response, headers: { ...response.headers(), 'x-total-count': '21' }, json: data })
+  })
+  await page.goto('/orders')
+  await btn(page, '下一页订单').click()
+  await expect(page.locator('tbody')).toContainText('末页客户')
+  await page.getByPlaceholder('搜索订单号或客户').fill('栖木')
+  await expect(page.locator('tbody')).toContainText('PO-2612-048')
+  await expect(btn(page, '下一页订单')).toHaveCount(0)
+  await btn(page, '录入来信').click()
+  await btn(dialog(page), '下一页订单').click()
+  await expect(page.getByLabel('关联订单')).toContainText('PO-LAST')
+  await expect(page.getByLabel('关联订单')).toHaveValue('')
+  await expect(btn(page, '提交提取')).toBeDisabled()
+})
+
+test('首次查单失败后可重试，恢复时不擅自关联第一单', async ({ page }) => {
+  await page.goto('/inbox')
+  await page.route('**/api/orders?*', (route) => route.fulfill({
+    status: 503, json: { detail: '订单查询暂不可用' },
+  }), { times: 1 })
+  await btn(page, '录入来信').click()
+  await expect(dialog(page).getByRole('alert')).toContainText('订单查询暂不可用')
+  await expect(btn(page, '提交提取')).toBeDisabled()
+  await btn(dialog(page), '重试').click()
+  const select = page.getByLabel('关联订单')
+  await expect(select).toContainText('PO-2612-048')
+  await expect(select).toHaveValue('')
+  await expect(btn(page, '填入示例')).toBeDisabled()
+  await select.selectOption('PO-2612-048')
+  await expect(btn(page, '填入示例')).toBeEnabled()
+})
