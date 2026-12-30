@@ -2,7 +2,7 @@ import os
 import secrets
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
@@ -189,8 +189,26 @@ def retry(uid: int, actor=Depends(reviewer)):
 
 
 @app.get('/api/orders')
-def orders(_=Depends(user)):
+def orders(
+    response: Response,
+    q: str = Query('', max_length=100),
+    page: int | None = Query(None, ge=1, le=1000000),
+    page_size: int = Query(20, ge=1, le=50),
+    _=Depends(user),
+):
     with Session() as db:
+        stmt = select(Order)
+        if term := q.strip():
+            stmt = stmt.where(
+                or_(
+                    Order.code.icontains(term, autoescape=True),
+                    Order.customer.icontains(term, autoescape=True),
+                )
+            )
+        if page is not None:
+            count = db.scalar(stmt.with_only_columns(func.count(), maintain_column_froms=True))
+            response.headers['X-Total-Count'] = str(count)
+            stmt = stmt.offset((page - 1) * page_size).limit(page_size)
         return [
             {
                 **o.snapshot(),
@@ -199,7 +217,7 @@ def orders(_=Depends(user)):
                 'contact': o.contact,
                 'email': o.email,
             }
-            for o in db.scalars(select(Order).order_by(Order.code.desc()))
+            for o in db.scalars(stmt.order_by(Order.code.desc()))
         ]
 
 
