@@ -48,7 +48,6 @@ let noticeTimer
 export const useDesk = defineStore('desk', {
   state: () => ({
     me: null,
-    orders: [],
     list: [],
     counts: {},
     filter: 'pending',
@@ -74,9 +73,6 @@ export const useDesk = defineStore('desk', {
       clearTimeout(noticeTimer)
       noticeTimer = setTimeout(() => (this.toast = ''), 3500)
     },
-    async reloadOrders() {
-      this.orders = (await api.get('/orders')).data
-    },
     async refresh(quiet = false) {
       const seq = ++this.serial
       if (!quiet) this.loading = true
@@ -100,7 +96,6 @@ export const useDesk = defineStore('desk', {
     async init() {
       try {
         const { data } = await api.get('/me')
-        await this.reloadOrders()
         this.me = data
         this.failed = ''
       } catch (e) {
