@@ -4,13 +4,16 @@ import { useRoute } from 'vue-router'
 import { X, ArrowRight, FileText } from 'lucide-vue-next'
 import { api, useDesk, errorText } from '../store'
 import Modal from './Modal.vue'
+import { useOrders } from '../useOrders'
+import OrderPages from './OrderPages.vue'
 const desk = useDesk(),
   route = useRoute()
 const emit = defineEmits(['close', 'created'])
-const code = ref(
-  desk.orders.find((o) => o.code === route.params.code)?.code || desk.orders[0]?.code,
+const { query, rows, page, count, size, error, pending, retry } = useOrders(
+  () => true, route.params.code || '',
 )
-const order = computed(() => desk.orders.find((x) => x.code === code.value))
+const code = ref('')
+const order = computed(() => rows.value.find((o) => o.code === code.value))
 const subject = ref(''),
   body = ref(''),
   sender = ref(''),
@@ -18,14 +21,15 @@ const subject = ref(''),
   busy = ref(false),
   failure = ref('')
 const uid = crypto.randomUUID()
-watch(
-  code,
-  () => {
-    const o = order.value
-    if (o) sender.value = `${o.contact} <${o.email}>`
-  },
-  { immediate: true },
-)
+let initialCode = route.params.code || ''
+watch([query, page], () => { initialCode = '' })
+watch(rows, (list) => {
+  code.value = list.find((o) => o.code === initialCode)?.code || ''
+  if (list.length) initialCode = ''
+})
+watch(order, (o) => {
+  sender.value = o ? `${o.contact} <${o.email}>` : ''
+})
 function sample() {
   if ((subject.value || body.value) && !window.confirm('使用示例覆盖当前主题与正文？')) return
   const o = order.value,
@@ -37,7 +41,7 @@ function close() {
   if (!busy.value) emit('close')
 }
 async function submit() {
-  if (busy.value || !desk.leave()) return
+  if (busy.value || !order.value || !desk.leave()) return
   busy.value = true
   failure.value = ''
   try {
@@ -64,14 +68,18 @@ async function submit() {
         <h2>录入来信</h2>
         <button type="button" class="icon" aria-label="关闭" @click="close"><X /></button>
       </div>
-      <div class="form-body">
+      <fieldset class="form-body" :disabled="busy">
+        <label>查找订单<input type="search" v-model="query" maxlength="100" placeholder="订单号或客户" /></label>
+        <div v-if="error" role="alert">{{ error }} <button type="button" @click="retry">重试</button></div>
         <label
-          >关联订单<select required v-model="code">
-            <option v-for="o in desk.orders" :key="o.code" :value="o.code">
+          >关联订单<select required v-model="code" :disabled="pending || !rows.length">
+            <option value="" disabled>{{ pending ? '查询中…' : rows.length ? '请选择订单' : '没有符合条件的订单' }}</option>
+            <option v-for="o in rows" :key="o.code" :value="o.code">
               {{ o.code }}　{{ o.customer }}　v{{ o.version }}
             </option>
           </select></label
         >
+        <OrderPages v-if="!error" v-model="page" :count="count" :size="size" :busy="pending" />
         <label>发件人<input required maxlength="120" v-model.trim="sender" /></label>
         <label
           >邮件主题<input required maxlength="120" v-model="subject" placeholder="输入原始主题"
@@ -79,7 +87,7 @@ async function submit() {
         <div>
           <div class="split">
             <label for="mail-text">邮件正文</label
-            ><button type="button" class="link" @click="sample">
+            ><button type="button" class="link" :disabled="!order" @click="sample">
               <FileText :size="14" />填入示例
             </button>
           </div>
@@ -100,14 +108,18 @@ async function submit() {
             maxlength="180"
         /></label>
         <p v-if="failure" class="error" role="alert">{{ failure }}</p>
-      </div>
+      </fieldset>
       <div class="modal-foot">
         <small>{{
           desk.me.mode === 'offline' ? '本地规则提取 · 不外发' : '正文与商品标识将发送至模型服务'
         }}</small
         ><button type="button" @click="close">取消</button
-        ><button class="primary" :disabled="busy">提交提取<ArrowRight /></button>
+        ><button class="primary" :disabled="busy || !order">提交提取<ArrowRight /></button>
       </div>
     </form>
   </Modal>
 </template>
+
+<style scoped>
+fieldset.form-body { border: 0; margin: 0; min-width: 0 }
+</style>
