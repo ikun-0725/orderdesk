@@ -14,6 +14,7 @@ const { query, rows, page, count, size, error, pending, retry } = useOrders(
 )
 const code = ref('')
 const order = computed(() => rows.value.find((o) => o.code === code.value))
+const match = ref(null)
 const subject = ref(''),
   body = ref(''),
   sender = ref(''),
@@ -30,6 +31,7 @@ watch(rows, (list) => {
 watch(order, (o) => {
   sender.value = o ? `${o.contact} <${o.email}>` : ''
 })
+watch([code, subject, body, sender, source], () => { match.value = null })
 function sample() {
   if ((subject.value || body.value) && !window.confirm('使用示例覆盖当前主题与正文？')) return
   const o = order.value,
@@ -40,18 +42,34 @@ function sample() {
 function close() {
   if (!busy.value) emit('close')
 }
-async function submit() {
-  if (busy.value || !order.value || !desk.leave()) return
+function openOriginal() {
+  if (!match.value || !desk.leave()) return
+  desk.dirty = false
+  emit('created', match.value, true)
+}
+async function submit(confirmCopy = false) {
+  if (match.value && !confirmCopy) return
+  if (busy.value || !order.value) return
   busy.value = true
   failure.value = ''
   try {
-    const { data } = await api.post('/requests', {
+    const payload = {
       source_id: source.value.trim() || uid,
       order_code: code.value,
       sender: sender.value,
       subject: subject.value,
       body: body.value,
-    })
+    }
+    if (!match.value) {
+      const preview = await api.post('/requests/duplicates', payload)
+      if (preview.data.id) {
+        match.value = preview.data.id
+        return
+      }
+    }
+    // 查重不会切换申请。只有真正提交或打开原申请时，才确认是否放弃审核草稿。
+    if (!desk.leave()) return
+    const { data } = await api.post('/requests', payload)
     desk.dirty = false
     emit('created', data.id, data.duplicate)
   } catch (e) {
@@ -107,6 +125,10 @@ async function submit() {
             placeholder="留空自动生成，或填写原邮件 Message-ID"
             maxlength="180"
         /></label>
+        <div v-if="match" role="alert" class="duplicate">
+          申请 #{{ match }} 的订单、发件人、主题和正文相同。请核对是否重复录入。
+          <button type="button" class="link" @click="openOriginal">打开原申请</button>
+        </div>
         <p v-if="failure" class="error" role="alert">{{ failure }}</p>
       </fieldset>
       <div class="modal-foot">
@@ -114,7 +136,8 @@ async function submit() {
           desk.me.mode === 'offline' ? '本地规则提取 · 不外发' : '正文与商品标识将发送至模型服务'
         }}</small
         ><button type="button" @click="close">取消</button
-        ><button class="primary" :disabled="busy || !order">提交提取<ArrowRight /></button>
+        ><button v-if="match" type="button" class="primary" :disabled="busy" @click="submit(true)">仍作为新来信提交</button>
+        <button v-else class="primary" :disabled="busy || !order">提交提取<ArrowRight /></button>
       </div>
     </form>
   </Modal>
@@ -122,4 +145,5 @@ async function submit() {
 
 <style scoped>
 fieldset.form-body { border: 0; margin: 0; min-width: 0 }
+.duplicate { background: #fff4d6; color: #65450e; padding: 10px; border-radius: 6px }
 </style>
