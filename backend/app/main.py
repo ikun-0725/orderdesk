@@ -162,6 +162,27 @@ def detail(uid: int, _=Depends(user)):
         }
 
 
+@app.post('/api/requests/duplicates')
+def duplicate_mail(data: Intake, _=Depends(reviewer)):
+    # 仅提示人工核对。同一采购方可以再次发送一封内容相同的新邮件。
+    with Session() as db:
+        if db.scalar(select(Request.id).where(Request.source_id == data.source_id)):
+            # 已用过的编号由正式录入接口返回原申请或编号冲突。
+            return {'id': None}
+        match = db.scalar(
+            select(Request.id)
+            .where(
+                Request.order_code == data.order_code,
+                Request.sender == data.sender,
+                Request.subject == data.subject,
+                Request.body == data.body,
+            )
+            .order_by(Request.id.desc())
+            .limit(1)
+        )
+        return {'id': match}
+
+
 @app.post('/api/requests')
 def create(data: Intake, actor=Depends(reviewer)):
     with Session.begin() as db:

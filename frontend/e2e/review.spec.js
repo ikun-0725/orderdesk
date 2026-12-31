@@ -422,3 +422,54 @@ test('首次查单失败后可重试，恢复时不擅自关联第一单', async
   await select.selectOption('PO-2612-048')
   await expect(btn(page, '填入示例')).toBeEnabled()
 })
+
+test('重复录入先核对原申请，编辑后重新查重，也能明确新建', async ({ page }) => {
+  await page.goto('/')
+  const create = async () => {
+    await btn(page, '录入来信').click()
+    await page.getByLabel('关联订单').selectOption('PO-2612-041')
+    await btn(page, '填入示例').click()
+    await btn(page, '提交提取').click()
+  }
+  await create()
+  await expect(badge(page)).toHaveText('待审核')
+  await expect(page.locator('h1')).toContainText('PO-2612-041')
+  const original = page.url()
+  await create()
+  await expect(dialog(page).getByRole('alert')).toContainText('是否重复录入')
+  await btn(page, '打开原申请').click()
+  await expect(dialog(page)).toHaveCount(0)
+  await expect(page).toHaveURL(original)
+  await create()
+  await expect(btn(page, '仍作为新来信提交')).toBeVisible()
+  const subject = page.getByLabel('邮件主题')
+  const title = await subject.inputValue()
+  await subject.fill('另一封')
+  await expect(btn(page, '仍作为新来信提交')).toHaveCount(0)
+  await subject.fill(title)
+  await btn(page, '提交提取').click()
+  await btn(page, '仍作为新来信提交').click()
+  await expect(page).not.toHaveURL(original)
+  await expect(badge(page)).toHaveText('待审核')
+})
+
+test('查重失败保留表单，不绕过预览直接写入', async ({ page }) => {
+  let writes = 0
+  page.on('request', (r) => {
+    if (r.method() === 'POST' && new URL(r.url()).pathname === '/api/requests') writes++
+  })
+  await page.goto('/inbox')
+  await page.route('**/api/requests/duplicates', (route) => route.fulfill({
+    status: 503, json: { detail: '查重稍后重试' },
+  }))
+  await btn(page, '录入来信').click()
+  await page.getByLabel('关联订单').selectOption('PO-2612-048')
+  await btn(page, '填入示例').click()
+  const body = page.locator('#mail-text')
+  const draft = await body.inputValue()
+  await btn(page, '提交提取').click()
+  await expect(dialog(page).getByRole('alert')).toContainText('查重稍后重试')
+  await expect(body).toHaveValue(draft)
+  await expect(btn(page, '提交提取')).toBeEnabled()
+  expect(writes).toBe(0)
+})
