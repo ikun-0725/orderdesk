@@ -468,6 +468,39 @@ def test_order_pages_keep_legacy_shape_and_allow_literal_search():
         assert client.get('/api/orders?' + query).status_code == 422
 
 
+def test_duplicate_preview_is_scoped_read_only_and_does_not_merge_messages():
+    uid = queue()
+    path = '/api/requests/duplicates'
+    data = incoming(source='new').model_dump()
+
+    def counts():
+        with Session() as db:
+            return db.execute(
+                text('SELECT (SELECT count(*) FROM requests), (SELECT count(*) FROM events)')
+            ).one()
+
+    before = counts()
+    assert client.post(path, json=data, headers={'X-Demo-Role': 'viewer'}).status_code == 403
+    assert client.post(path, json=data).json() == {'id': uid}
+    assert client.post(path, json=incoming().model_dump()).json() == {'id': None}
+    for key, value in [
+        ('order_code', 'PO-2612-047'),
+        ('sender', '同事'),
+        ('subject', '其他'),
+        ('body', '新内容'),
+    ]:
+        assert client.post(path, json={**data, key: value}).json() == {'id': None}
+    assert counts() == before
+    assert client.get('/api/requests?q=下周调整').json()['items'][0]['id'] == uid
+    result = client.post('/api/requests', json=data).json()
+    assert not result['duplicate'] and result['id'] != uid
+    assert client.post('/api/requests', json=data).json() == {'id': result['id'], 'duplicate': True}
+    assert client.post(path, json={**data, 'source_id': 'third'}).json() == {'id': result['id']}
+    assert client.post(path, json=data).json() == {'id': None}
+    conflicting = {**data, 'subject': '更正后的主题'}
+    assert client.post('/api/requests', json=conflicting).status_code == 409
+
+
 def test_final_actor_is_part_of_replay_identity():
     data = command()
     with Session.begin() as db:
